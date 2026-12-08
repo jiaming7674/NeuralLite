@@ -2,6 +2,8 @@
 #define __LAYER_H__
 
 #include <iostream>
+#include <fstream>
+#include <memory>
 #include <Eigen/Dense>
 
 #include "activation.h"
@@ -9,27 +11,31 @@
 
 namespace Neural
 {
+  // Tag written before each layer in a saved model.
+  enum class LayerType : int
+  {
+    FC = 1,
+    ACTIVATION = 2
+  };
+
   class Layer
   {
-    protected:
-      Eigen::MatrixXd m_input;
-      Eigen::MatrixXd m_net_sum;
-      Eigen::MatrixXd m_output;
-      Eigen::MatrixXd m_weights;
-      Eigen::MatrixXd m_bias;
-      bool m_as_weight;
     public:
-      std::unique_ptr<Optimizer> m_optimizer;
+      // Used by layers with trainable parameters; defaults to plain SGD.
+      std::unique_ptr<Optimizer> m_optimizer = std::make_unique<Sgd>();
 
     public:
-    Layer() {};
+      Layer() {};
+      virtual ~Layer() {}
 
-    public:
+      virtual LayerType Type() const = 0;
+
+      // input: samples x features (one sample per row)
       virtual Eigen::MatrixXd FeedForward(const Eigen::MatrixXd& input) = 0;
-      virtual Eigen::MatrixXd BackPropagation(const Eigen::MatrixXd& output_error, float learning_rate) = 0;
+      // output_error: dL/d(output). Updates parameters, returns dL/d(input).
+      virtual Eigen::MatrixXd BackPropagation(const Eigen::MatrixXd& output_error, double learning_rate) = 0;
+      // Writes the layer body (the LayerType tag is written by Network::SaveModel).
       virtual void SaveLayer(std::ofstream &outfile) = 0;
-      virtual void SetWeights(Eigen::MatrixXd &weights) = 0;
-      virtual void SetBias(Eigen::MatrixXd &bias) = 0;
   };
 }
 

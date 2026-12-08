@@ -6,18 +6,25 @@
 
 namespace Neural
 {
+  // Stand-alone activation layer (no trainable parameters).
   class Activation_Layer : public Layer
   {
     private:
       Activation *p_activation;
+      Eigen::MatrixXd m_input;
 
     public:
-      Activation_Layer();
-      Activation_Layer(Activation *a);
+      explicit Activation_Layer(ActivationType type);
+      explicit Activation_Layer(Activation *a);   // takes ownership
       ~Activation_Layer();
 
-      virtual Eigen::MatrixXd FeedForward(Eigen::MatrixXd input_data);
-      virtual Eigen::MatrixXd BackPropagation(Eigen::MatrixXd output_error, float learning_rate);
+      LayerType Type() const override { return LayerType::ACTIVATION; }
+
+      Eigen::MatrixXd FeedForward(const Eigen::MatrixXd& input_data) override;
+      Eigen::MatrixXd BackPropagation(const Eigen::MatrixXd& output_error, double learning_rate) override;
+
+      void SaveLayer(std::ofstream &outfile) override;
+      static Activation_Layer* LoadLayer(std::ifstream &infile);
   };
 }
 

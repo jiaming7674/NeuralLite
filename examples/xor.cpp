@@ -38,10 +38,10 @@ int main(int argc, char *argv[])
   net->Use(new Mse());
 
   net->Add(new Fc_Layer(2, 5, ActivationType::TANH));
-  net->Add(new Fc_Layer(5, 5, ActivationType::RELU));
+  net->Add(new Fc_Layer(5, 5, ActivationType::LEAKY_RELU));
   net->Add(new Fc_Layer(5, 1, ActivationType::TANH));
 
-  net->UseOptimizer(new Adam(0.001));
+  net->UseOptimizer(new Adam());
   
   net->Fit(x_data, x_train, 10000, 0.01, 1);
 
@@ -51,6 +51,8 @@ int main(int argc, char *argv[])
     float max = y.maxCoeff(&maxRow, &maxCol);
     cout << "predict : " << y << "\t| result : " << maxCol << " | max " << max << endl;
   }
+
+  cout << "Test loss : " << net->Evaluate(x_test, (MatrixXd(4, 1) << 0, 1, 0, 1).finished()) << endl;
 
   net->SaveModel("test");
 

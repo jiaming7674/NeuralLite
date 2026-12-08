@@ -26,10 +26,12 @@ From Claude's Git Bash tool, wrap it: `MSYSTEM=UCRT64 CHERE_INVOKING=1 /c/msys64
 
 ## Architecture
 
-- `Network` (`neural/inc/network.h`, `neural/src/network.cpp`) owns a `std::vector<Layer*>` and a `Loss*`, and deletes both in its destructor — pass heap-allocated objects via `Add()` / `Use()` and don't free them yourself.
-- `UseOptimizer(Optimizer*)` calls `Clone()` to give **each layer its own optimizer instance** (Adam keeps per-layer moment state). Call it after all layers are added.
-- Data layout: samples are **rows** (`x_train` is `samples × features`). `Fit()` does mini-batch training by slicing row blocks, so bias must broadcast across the batch dimension.
-- `Layer` (`layers/layer.h`) is the abstract base: `FeedForward`, `BackPropagation(output_error, lr)` (returns the error for the previous layer), plus `SaveLayer`/`SetWeights`/`SetBias` for serialization. Implementations: `Fc_Layer` (dense) and `Activation_Layer` (wraps an `Activation` from `layers/activation.h` — Sigmoid, ReLU, LeakyReLU, ELU, Tanh, Softmax; no weights, `m_as_weight` distinguishes them).
-- `Loss` (`loss.h`, currently only `Mse`) and `Optimizer` (`optimizers/optimizer.h`, currently only `Adam`) are header-only.
-- `SaveModel` / `LoadModel` use a custom binary format (layer count, then each layer via `SaveLayer`). `LoadModel` reconstructs **every** layer with `Fc_Layer::LoadLayer` and always attaches `Mse`, and does not restore an optimizer — supporting other layer types or losses in saved models means adding a type tag to the format.
+- `Network` (`neural/inc/network.h`, `neural/src/network.cpp`) owns its layers, loss and optimizer (it deletes them) — pass heap-allocated objects to `Add()` / `Use()` / `UseOptimizer()`.
+- `UseOptimizer()` keeps a prototype and `Clone()`s it into every layer (including layers added later), so each layer has its own Adam state. Layers default to `Sgd`. The learning rate always comes from `Fit(...)`; `Adam`'s constructor only takes betas/epsilon.
+- Data layout: samples are **rows**. `Fit()` shuffles (via `Core::Rng()`) and trains in mini-batches; the MSE derivative already averages over the batch, so layer gradients are plain sums (`Xᵀδ`, `δ.colwise().sum()`).
+- `Layer` (`layers/layer.h`) is abstract: `Type()`, `FeedForward`, `BackPropagation(output_error, lr)` (updates params, returns dL/d(input)), `SaveLayer`. Implementations: `Fc_Layer` (dense, with optional built-in activation; He init for ReLU-family, Xavier otherwise, zero bias) and `Activation_Layer` (stand-alone activation, no params).
+- Activations (`layers/activation.h`) back-propagate through `Activation::Backward(x, grad)`; element-wise ones use `f'(x)*grad`, `Softmax` overrides it with the full Jacobian. Use `CreateActivation(type)` to construct by enum.
+- `Core::Seed(n)` makes weight init and shuffling reproducible; otherwise the RNG is seeded from `std::random_device`.
+- Model files: magic `NLM2`, layer count, then per layer a `LayerType` tag + `SaveLayer` body. `LoadModel` still reads the old untagged format (Fc layers only). Adding a layer type means a new `LayerType` value, `SaveLayer`/`LoadLayer`, and a case in `Network::LoadModel`. Loss and optimizer state are not saved (`LoadModel` attaches `Mse`).
+- `Predict()` runs one batched forward pass (`PredictBatch()`) and splits rows; `Evaluate(x, y)` returns the loss.
 - Some source comments are in Traditional Chinese.
