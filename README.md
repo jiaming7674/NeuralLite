@@ -37,7 +37,7 @@ Open terminal (MSYS2 or MinGW-w64) in the project root and run:
 make
 ```
 
-By default, this compiles `examples/game.cpp` and produces the `run` executable.
+By default, this compiles `examples/game.cpp` and produces the `run` executable. Both MSYS2 `make` and `mingw32-make` work; Eigen is located automatically from the compiler.
 
 ### 2. Run the example
 
@@ -47,11 +47,10 @@ By default, this compiles `examples/game.cpp` and produces the `run` executable.
 
 ### 3. Build other examples (e.g. XOR)
 
-Edit the `Makefile`, change `MAIN=game` to `MAIN=xor`, then rebuild:
+Pass `MAIN` on the command line:
 
 ```
-make clean
-make
+make MAIN=xor
 ./run
 ```
 

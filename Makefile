@@ -1,30 +1,50 @@
-CC=/usr/bin/g++
-SDIR=./neural/src
-ODIR=./bin
-INC=-I./neural/inc -I/ucrt64/include/eigen3 -I/ucrt64/include
-TARGET=run
-CFLAGS=-O4
-SRCS=network.cpp core.cpp layers/activation_layer.cpp layers/fc_layer.cpp
-_OBJS=$(patsubst %.cpp, ${ODIR}/%.o, $(notdir ${SRCS}))
-LIB=-lpthread -lraylib -lopengl32 -lwinmm -lgdi32
+# Make's built-in default CC is "cc", which MSYS2 UCRT64 doesn't provide.
+ifeq ($(origin CC),default)
+CC := g++
+endif
 
-MAIN=game
+# Example to build: examples/$(MAIN).cpp  (override: make MAIN=xor)
+MAIN   ?= game
+TARGET := run$(if $(findstring mingw,$(shell $(CC) -dumpmachine)),.exe)
 
-.PHONY: clean
+SDIR := neural/src
+ODIR := bin
 
-${TARGET}: ${SRCS} ${MAIN}
-	${CC} ${CFLAGS} -o ${TARGET} ${_OBJS} ./bin/${MAIN}.o -L/ucrt64/lib ${LIB}
+# Locate the toolchain prefix (e.g. C:/msys64/ucrt64) from the compiler itself,
+# so this works with both MSYS make and mingw32-make without path conversion issues.
+TOOLCHAIN_LIB := $(dir $(shell $(CC) -print-file-name=libstdc++.a))
+EIGEN_INC     ?= $(TOOLCHAIN_LIB)../include/eigen3
+
+CFLAGS ?= -O3
+INC    := -Ineural/inc -I$(EIGEN_INC)
+LIB    := -lraylib -lopengl32 -lwinmm -lgdi32
+
+SRCS := network.cpp core.cpp layers/activation_layer.cpp layers/fc_layer.cpp
+OBJS := $(addprefix $(ODIR)/,$(notdir $(SRCS:.cpp=.o)))
+DEPS := $(OBJS:.o=.d) $(ODIR)/$(MAIN).d
+
+vpath %.cpp $(SDIR) $(SDIR)/layers examples
+
+.PHONY: all clean
+
+all: $(TARGET)
+
+$(TARGET): $(OBJS) $(ODIR)/$(MAIN).o $(ODIR)/main-$(MAIN).stamp
+	$(CC) $(CFLAGS) -o $@ $(OBJS) $(ODIR)/$(MAIN).o $(LIB)
 	@echo "Create TARGET done !!"
 
+$(ODIR)/%.o: %.cpp | $(ODIR)
+	$(CC) $(CFLAGS) $(INC) -MMD -MP -c $< -o $@
 
-%.cpp:
-	${CC} ${CFLAGS} -c ${INC} ${SDIR}/$@ -o ${ODIR}/$(notdir $*).o
+$(ODIR):
+	mkdir -p $(ODIR)
 
-
-${MAIN}:
-	${CC} ${CFLAGS} -L/ucrt64/lib -lraylib -lopengl32 -lwinmm -lgdi32 -c ${INC} ./examples/$@.cpp -o ${ODIR}/$(notdir $@).o
-
+# One stamp per example; switching MAIN deletes the others, forcing a relink.
+$(ODIR)/main-$(MAIN).stamp: | $(ODIR)
+	@rm -f $(ODIR)/main-*.stamp
+	@touch $@
 
 clean:
-	-rm -rf ${ODIR}/*.o
-	-rm ${TARGET}
+	rm -rf $(ODIR)/*.o $(ODIR)/*.d $(ODIR)/main-*.stamp run run.exe
+
+-include $(DEPS)
