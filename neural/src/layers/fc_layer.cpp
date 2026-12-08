@@ -117,6 +117,14 @@ Fc_Layer* Fc_Layer::LoadLayer(ifstream &infile)
 }
 
 
+void Fc_Layer::CopyParametersFrom(const Layer& other)
+{
+  const Fc_Layer& o = dynamic_cast<const Fc_Layer&>(other);
+  this->m_weights = o.m_weights;
+  this->m_bias = o.m_bias;
+}
+
+
 void Fc_Layer::SetWeights(const Eigen::MatrixXd &weights)
 {
   this->m_weights = weights;

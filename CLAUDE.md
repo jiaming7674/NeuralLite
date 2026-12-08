@@ -22,7 +22,8 @@ From Claude's Git Bash tool, wrap it: `MSYSTEM=UCRT64 CHERE_INVOKING=1 /c/msys64
 - `bin/` is created automatically; header dependencies are tracked via `-MMD` `.d` files. `bin/main-<MAIN>.stamp` forces a relink when `MAIN` changes.
 - Raylib libs are always linked, even for `xor`.
 - Adding a new library source file requires adding it to `SRCS`.
-- The xor example writes a model file named `test` in the repo root (untracked).
+- The xor example writes a model file `test`; the game writes `game_model` (both git-ignored).
+- Game modes: `./run.exe` (GUI, loads `game_model` if present and keeps learning; hold F to fast-forward), `./run.exe --train N` (headless DQN training + 1000-episode greedy evaluation + save), `./run.exe --eval N` (evaluate saved model). Use `--train`/`--eval` to measure changes to the game's learning — training-time success (with epsilon exploration) can hide greedy-policy failures such as turning in place forever.
 
 ## Architecture
 
@@ -33,5 +34,6 @@ From Claude's Git Bash tool, wrap it: `MSYSTEM=UCRT64 CHERE_INVOKING=1 /c/msys64
 - Activations (`layers/activation.h`) back-propagate through `Activation::Backward(x, grad)`; element-wise ones use `f'(x)*grad`, `Softmax` overrides it with the full Jacobian. Use `CreateActivation(type)` to construct by enum.
 - `Core::Seed(n)` makes weight init and shuffling reproducible; otherwise the RNG is seeded from `std::random_device`.
 - Model files: magic `NLM2`, layer count, then per layer a `LayerType` tag + `SaveLayer` body. `LoadModel` still reads the old untagged format (Fc layers only). Adding a layer type means a new `LayerType` value, `SaveLayer`/`LoadLayer`, and a case in `Network::LoadModel`. Loss and optimizer state are not saved (`LoadModel` attaches `Mse`).
+- `Network::CopyParametersFrom()` copies weights between identically shaped networks (used for the DQN target network).
 - `Predict()` runs one batched forward pass (`PredictBatch()`) and splits rows; `Evaluate(x, y)` returns the loss.
 - Some source comments are in Traditional Chinese.

@@ -45,6 +45,14 @@ By default, this compiles `examples/game.cpp` and produces the `run` executable.
 ./run
 ```
 
+The game example (a DQN agent that learns to steer to the green goal) also has headless modes:
+
+```
+./run --train 60000   # train without a window, evaluate 1000 episodes, save game_model
+./run --eval 1000     # evaluate the saved game_model
+./run                 # GUI: loads game_model if present; hold F to fast-forward, arrow keys move the goal
+```
+
 ### 3. Build other examples (e.g. XOR)
 
 Pass `MAIN` on the command line:

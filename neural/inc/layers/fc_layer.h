@@ -25,6 +25,7 @@ namespace Neural
       Eigen::MatrixXd BackPropagation(const Eigen::MatrixXd& output_error, double learning_rate) override;
 
       void SaveLayer(std::ofstream &outfile) override;
+      void CopyParametersFrom(const Layer& other) override;
       static Fc_Layer* LoadLayer(std::ifstream &infile);
       void SetWeights(const Eigen::MatrixXd &weights);
       void SetBias(const Eigen::MatrixXd &bias);

@@ -1,13 +1,24 @@
 #include <raylib.h>
 #include <cmath>
-#include <string>
-#include "network.h"
-#include "layers/fc_layer.h"
-#include "layers/activation_layer.h"
-#include <vector>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <memory>
 #include <random>
+#include <string>
+#include <vector>
+#include "network.h"
+#include "core.h"
 
 using namespace Neural;
+
+// Usage:
+//   run                  GUI: loads game_model if present and keeps learning live
+//                        (hold F to fast-forward training, arrow keys move the goal)
+//   run --train N        headless: train N steps from scratch, evaluate, save game_model
+//   run --eval  N        headless: evaluate game_model greedily over N episodes
 
 const int screenWidth = 800;
 const int screenHeight = 600;
@@ -15,16 +26,27 @@ const float playerSize = 20.0f;
 const float playerSpeed = 2.0f;
 const float playerRotationSpeed = 2.0f;
 const float wallThickness = 10.0f;
+const float maxDistance = 1000.0f;   // ~ screen diagonal, used to normalise distance
+const int maxEpisodeSteps = 1000;
+const char *modelFile = "game_model";
 
 #define MOVE_LEFT     0x01
 #define MOVE_RIGHT    0x02
 #define MOVE_FORWARD  0x04
 #define MOVE_BACKWORD 0x08
 
+// Turning in place lets the agent reach goals inside its turning circle
+// (~57 px when always moving forward), which it otherwise can only orbit.
+enum Action { FORWARD, FORWARD_LEFT, FORWARD_RIGHT, TURN_LEFT, TURN_RIGHT, ACTION_COUNT };
+const int actionInput[ACTION_COUNT] = {
+  MOVE_FORWARD, MOVE_FORWARD | MOVE_LEFT, MOVE_FORWARD | MOVE_RIGHT, MOVE_LEFT, MOVE_RIGHT
+};
+const int stateSize = 3;   // sin(angle), cos(angle), distance
+
 struct Player
 {
   Vector2 position;
-  float rotation;
+  float rotation;   // degrees, kept in [0, 360)
   Vector2 direction;
 };
 
@@ -34,80 +56,383 @@ struct Goal
   float radius;
 };
 
-Player player;
-Goal goal;
 
-void InitGame()
+// ---------------------------------------------------------------- environment
+
+struct StepResult
 {
-  player.position = (Vector2){screenWidth / 2.0f, screenHeight / 2.0f};
-  player.rotation = (float)GetRandomValue(0, 360);
-  player.direction = (Vector2){1.0f, 0.0f};
+  double reward;
+  bool terminal;    // goal reached or wall hit: no bootstrapping from next state
+  bool truncated;   // episode hit the step limit: reset, but still bootstrap
+  bool reached;
+};
 
-  goal.position = (Vector2){(float)GetRandomValue(50, screenWidth - 50), (float)GetRandomValue(50, screenHeight - 50)};
-  goal.radius = 10.0f;
-}
-
-void UpdatePlayer(int inputAction)
+class Environment
 {
-  if (inputAction & MOVE_FORWARD)
+public:
+  Player player;
+  Goal goal;
+  int steps = 0;
+
+  explicit Environment(unsigned int seed) : m_rng(seed) { Reset(); }
+
+  void Reset()
   {
-    player.position.x += player.direction.x * playerSpeed;
-    player.position.y += player.direction.y * playerSpeed;
+    player.position = (Vector2){screenWidth / 2.0f, screenHeight / 2.0f};
+    player.rotation = (float)RandomInt(0, 359);
+    player.direction = (Vector2){cosf(player.rotation * DEG2RAD), sinf(player.rotation * DEG2RAD)};
+
+    goal.position = (Vector2){(float)RandomInt(50, screenWidth - 50), (float)RandomInt(50, screenHeight - 50)};
+    goal.radius = 10.0f;
+    steps = 0;
   }
-  else if (inputAction & MOVE_BACKWORD)
+
+  // Signed angle from the player's heading to the goal, in [-180, 180].
+  float AngleToGoal() const
   {
-    player.position.x -= player.direction.x * playerSpeed;
-    player.position.y -= player.direction.y * playerSpeed; 
+    float dx = goal.position.x - player.position.x;
+    float dy = goal.position.y - player.position.y;
+    return remainderf(atan2f(dy, dx) * RAD2DEG - player.rotation, 360.0f);
   }
 
-  if (inputAction & MOVE_LEFT)
-    player.rotation += playerRotationSpeed;
-  if (inputAction & MOVE_RIGHT)
-    player.rotation -= playerRotationSpeed;
+  float DistanceToGoal() const
+  {
+    float dx = goal.position.x - player.position.x;
+    float dy = goal.position.y - player.position.y;
+    return sqrtf(dx * dx + dy * dy);
+  }
 
-  // Update direction
-  player.direction.x = cos(player.rotation * DEG2RAD);
-  player.direction.y = sin(player.rotation * DEG2RAD);
+  // Network input, all features in [-1, 1].
+  Eigen::RowVectorXd Observe() const
+  {
+    float angle = AngleToGoal() * DEG2RAD;
+    Eigen::RowVectorXd s(stateSize);
+    s << sin(angle), cos(angle), DistanceToGoal() / maxDistance;
+    return s;
+  }
 
-  // Collision Detection
-  if (player.position.x < wallThickness)
-    player.position.x = wallThickness;
-  if (player.position.y < wallThickness)
-    player.position.y = wallThickness;
-  if (player.position.x > screenWidth - wallThickness)
-    player.position.x = screenWidth - wallThickness;
-  if (player.position.y > screenHeight - wallThickness)
-    player.position.y = screenHeight - wallThickness;
+  StepResult Step(int action)
+  {
+    float before = DistanceToGoal();
+    UpdatePlayer(actionInput[action]);
+    steps++;
+
+    StepResult r = {0.0, false, false, false};
+    if (GoalReached()) {
+      r.reward = 10.0;
+      r.terminal = r.reached = true;
+    }
+    else if (player.position.x <= wallThickness || player.position.x >= screenWidth - wallThickness ||
+             player.position.y <= wallThickness || player.position.y >= screenHeight - wallThickness) {
+      r.reward = -10.0;
+      r.terminal = true;
+    }
+    else {
+      // Progress towards the goal, in [-1, 1] per step, minus a small time cost.
+      r.reward = (before - DistanceToGoal()) / playerSpeed - 0.1;
+      r.truncated = steps >= maxEpisodeSteps;
+    }
+    return r;
+  }
+
+private:
+  std::mt19937 m_rng;
+
+  int RandomInt(int min, int max) { return std::uniform_int_distribution<>(min, max)(m_rng); }
+
+  void UpdatePlayer(int inputAction)
+  {
+    if (inputAction & MOVE_FORWARD)
+    {
+      player.position.x += player.direction.x * playerSpeed;
+      player.position.y += player.direction.y * playerSpeed;
+    }
+    else if (inputAction & MOVE_BACKWORD)
+    {
+      player.position.x -= player.direction.x * playerSpeed;
+      player.position.y -= player.direction.y * playerSpeed;
+    }
+
+    if (inputAction & MOVE_LEFT)
+      player.rotation += playerRotationSpeed;
+    if (inputAction & MOVE_RIGHT)
+      player.rotation -= playerRotationSpeed;
+    player.rotation = fmodf(player.rotation + 360.0f, 360.0f);
+
+    // Update direction
+    player.direction.x = cosf(player.rotation * DEG2RAD);
+    player.direction.y = sinf(player.rotation * DEG2RAD);
+
+    // Collision Detection
+    if (player.position.x < wallThickness)
+      player.position.x = wallThickness;
+    if (player.position.y < wallThickness)
+      player.position.y = wallThickness;
+    if (player.position.x > screenWidth - wallThickness)
+      player.position.x = screenWidth - wallThickness;
+    if (player.position.y > screenHeight - wallThickness)
+      player.position.y = screenHeight - wallThickness;
+  }
+
+  bool GoalReached() const
+  {
+    return CheckCollisionCircleRec(goal.position, goal.radius,
+                                   (Rectangle){player.position.x - playerSize / 2, player.position.y - playerSize / 2, playerSize, playerSize});
+  }
+};
+
+
+// ---------------------------------------------------------------- agent
+
+struct Experience
+{
+  Eigen::RowVectorXd state;
+  int action;
+  double reward;
+  Eigen::RowVectorXd next_state;
+  bool terminal;
+};
+
+// Fixed-size ring buffer of transitions.
+class ReplayBuffer
+{
+private:
+  std::vector<Experience> m_buffer;
+  size_t m_capacity;
+  size_t m_next = 0;
+
+public:
+  explicit ReplayBuffer(size_t capacity) : m_capacity(capacity) { m_buffer.reserve(capacity); }
+
+  void Add(const Experience &exp)
+  {
+    if (m_buffer.size() < m_capacity) m_buffer.push_back(exp);
+    else m_buffer[m_next] = exp;
+    m_next = (m_next + 1) % m_capacity;
+  }
+
+  const Experience &Sample() const
+  {
+    return m_buffer[std::uniform_int_distribution<size_t>(0, m_buffer.size() - 1)(Core::Rng())];
+  }
+
+  size_t Size() const { return m_buffer.size(); }
+};
+
+
+// Double DQN with a periodically synced target network.
+class DqnAgent
+{
+public:
+  double epsilon = 1.0;
+  long trainSteps = 0;
+
+  DqnAgent() : m_online(BuildNetwork()), m_target(BuildNetwork()), m_buffer(50000)
+  {
+    m_online->UseOptimizer(new Adam());
+    m_target->CopyParametersFrom(*m_online);
+  }
+
+  static std::unique_ptr<Network> BuildNetwork()
+  {
+    std::unique_ptr<Network> net(new Network());
+    net->Add(new Fc_Layer(stateSize, 64, ActivationType::TANH));
+    net->Add(new Fc_Layer(64, 64, ActivationType::LEAKY_RELU));
+    net->Add(new Fc_Layer(64, ACTION_COUNT, ActivationType::NONE));
+    net->Use(new Mse());
+    return net;
+  }
+
+  int Act(const Eigen::RowVectorXd &state, bool greedy)
+  {
+    if (!greedy && std::uniform_real_distribution<>(0, 1)(Core::Rng()) < epsilon) {
+      return std::uniform_int_distribution<>(0, ACTION_COUNT - 1)(Core::Rng());
+    }
+    Eigen::Index best;
+    m_online->PredictBatch(state).row(0).maxCoeff(&best);
+    return (int)best;
+  }
+
+  void Remember(const Experience &exp) { m_buffer.Add(exp); }
+
+  // One gradient step on a replay mini-batch.
+  void Train()
+  {
+    if (m_buffer.Size() < warmup) return;
+
+    std::vector<const Experience*> batch(batchSize);
+    Eigen::MatrixXd states(batchSize, stateSize), next_states(batchSize, stateSize);
+    for (int i = 0; i < batchSize; i++) {
+      batch[i] = &m_buffer.Sample();
+      states.row(i) = batch[i]->state;
+      next_states.row(i) = batch[i]->next_state;
+    }
+
+    // Targets equal current predictions except for the action taken, so only
+    // that output receives a gradient.
+    Eigen::MatrixXd targets = m_online->PredictBatch(states);
+    Eigen::MatrixXd next_online = m_online->PredictBatch(next_states);
+    Eigen::MatrixXd next_target = m_target->PredictBatch(next_states);
+
+    for (int i = 0; i < batchSize; i++) {
+      double y = batch[i]->reward;
+      if (!batch[i]->terminal) {
+        Eigen::Index best;
+        next_online.row(i).maxCoeff(&best);           // online net picks the action,
+        y += gamma * next_target(i, best);            // target net evaluates it
+      }
+      targets(i, batch[i]->action) = y;
+    }
+
+    m_online->Fit(states, targets, 1, learningRate, batchSize, 0);
+
+    trainSteps++;
+    epsilon = std::max(epsilonMin, 1.0 - (1.0 - epsilonMin) * trainSteps / epsilonDecaySteps);
+    if (trainSteps % targetSyncSteps == 0) {
+      m_target->CopyParametersFrom(*m_online);
+    }
+  }
+
+  void Save() { m_online->SaveModel(modelFile); }
+
+  bool Load()
+  {
+    std::ifstream probe(modelFile);
+    if (!probe) return false;
+    probe.close();
+
+    Network *loaded = Network::LoadModel(modelFile);
+    if (loaded == nullptr) return false;
+    m_online.reset(loaded);
+    m_online->UseOptimizer(new Adam());
+    m_target->CopyParametersFrom(*m_online);
+    return true;
+  }
+
+private:
+  static constexpr double gamma = 0.95;
+  static constexpr double learningRate = 1e-3;
+  static constexpr int batchSize = 64;
+  static constexpr size_t warmup = 1000;
+  static constexpr double epsilonMin = 0.05;
+  static constexpr double epsilonDecaySteps = 30000;
+  static constexpr long targetSyncSteps = 1000;
+
+  std::unique_ptr<Network> m_online;
+  std::unique_ptr<Network> m_target;
+  ReplayBuffer m_buffer;
+};
+
+
+// ---------------------------------------------------------------- loops
+
+// Rolling statistics over the last 100 episodes.
+struct EpisodeStats
+{
+  std::deque<bool> reached;
+  std::deque<double> returns;
+  double current = 0;
+  long episodes = 0;
+
+  void Add(double reward) { current += reward; }
+
+  void End(bool success)
+  {
+    reached.push_back(success);
+    returns.push_back(current);
+    if (reached.size() > 100) { reached.pop_front(); returns.pop_front(); }
+    current = 0;
+    episodes++;
+  }
+
+  double SuccessRate() const
+  {
+    if (reached.empty()) return 0;
+    int n = 0;
+    for (bool r : reached) n += r;
+    return 100.0 * n / reached.size();
+  }
+
+  double MeanReturn() const
+  {
+    if (returns.empty()) return 0;
+    double s = 0;
+    for (double r : returns) s += r;
+    return s / returns.size();
+  }
+};
+
+// Advances one environment step and learns from it.
+void TrainStep(Environment &env, DqnAgent &agent, EpisodeStats &stats)
+{
+  Eigen::RowVectorXd state = env.Observe();
+  int action = agent.Act(state, false);
+  StepResult r = env.Step(action);
+
+  // Observe before any reset so next_state belongs to this episode.
+  agent.Remember({state, action, r.reward, env.Observe(), r.terminal});
+  agent.Train();
+
+  stats.Add(r.reward);
+  if (r.terminal || r.truncated) {
+    stats.End(r.reached);
+    env.Reset();
+  }
 }
 
-bool CheckGoalReached()
+// Greedy policy over fresh episodes: returns success percentage.
+double Evaluate(DqnAgent &agent, int episodes, double *avgSteps)
 {
-  return CheckCollisionCircleRec(goal.position, goal.radius,
-                                 (Rectangle){player.position.x - playerSize / 2, player.position.y - playerSize / 2, playerSize, playerSize});
+  Environment env(12345);
+  int success = 0;
+  long steps = 0;
+  for (int e = 0; e < episodes; e++) {
+    env.Reset();
+    while (true) {
+      StepResult r = env.Step(agent.Act(env.Observe(), true));
+      if (r.reached) { success++; steps += env.steps; }
+      if (r.terminal || r.truncated) break;
+    }
+  }
+  if (avgSteps) *avgSteps = success ? (double)steps / success : 0;
+  return 100.0 * success / episodes;
 }
 
-void CalculateDirectionToGoal(float &angleDifference, float &distance)
+int RunHeadless(bool train, long count)
 {
-  float dx = goal.position.x - player.position.x;
-  float dy = goal.position.y - player.position.y;
+  DqnAgent agent;
 
-  // Caculate angle
-  float angleToGoal = atan2(dy, dx) * RAD2DEG;
+  if (train) {
+    Environment env(1);
+    EpisodeStats stats;
+    for (long t = 1; t <= count; t++) {
+      TrainStep(env, agent, stats);
+      if (t % 10000 == 0) {
+        printf("step %7ld | episodes %6ld | epsilon %.3f | last-100 success %5.1f%% | mean return %7.2f\n",
+               t, stats.episodes, agent.epsilon, stats.SuccessRate(), stats.MeanReturn());
+        fflush(stdout);
+      }
+    }
+    agent.Save();
+    printf("saved %s\n", modelFile);
+    count = 1000;
+  }
+  else if (!agent.Load()) {
+    fprintf(stderr, "cannot load %s\n", modelFile);
+    return 1;
+  }
 
-  // Convert angle to 0-360 degree range
-  if (angleToGoal < 0) angleToGoal += 360;
-
-  angleDifference = angleToGoal - fmod(player.rotation, 360);
-
-  if (angleDifference > 180)  angleDifference -= 360;
-  if (angleDifference < -180) angleDifference += 360;
-
-  // Caculate distance
-  distance = sqrt(dx * dx + dy * dy);
+  double avgSteps;
+  double rate = Evaluate(agent, (int)count, &avgSteps);
+  printf("greedy evaluation over %ld episodes: success %.1f%%, avg steps to goal %.0f\n", count, rate, avgSteps);
+  return 0;
 }
 
-void DrawGame()
+
+void DrawGame(const Environment &env)
 {
+  const Player &player = env.player;
+
   // Draw walls
   DrawRectangle(0, 0, screenWidth, wallThickness, GRAY);
   DrawRectangle(0, screenHeight - wallThickness, screenWidth, wallThickness, GRAY);
@@ -127,243 +452,66 @@ void DrawGame()
              3, RED);
 
   // 繪製目標
-  DrawCircleV(goal.position, goal.radius, GREEN);
+  DrawCircleV(env.goal.position, env.goal.radius, GREEN);
 }
 
-
-
-class QNetwork : public Neural::Network
-{
-public:
-  QNetwork() : Neural::Network()
-  {
-    // Input layer: 2 neurons (angle, distance)
-    this->Add(new Fc_Layer(2, 64, ActivationType::TANH));
-    this->Add(new Fc_Layer(64, 32, ActivationType::LEAKY_RELU));
-    // Output layer: 3 neurons (left, right, none)
-    this->Add(new Fc_Layer(32, 3, ActivationType::NONE));
-
-    this->Use(new Mse());
-  }
-
-  Eigen::MatrixXd GetQValues(const Eigen::MatrixXd &state)
-  {
-    return this->Predict(state)[0];
-  }
-};
-
-
-
-struct Experience {
-    Eigen::MatrixXd state;
-    int action;
-    double reward;
-    Eigen::MatrixXd next_state;
-    bool done;
-};
-
-class ReplayBuffer {
-private:
-    std::vector<Experience> buffer;
-    size_t max_size;
-    std::random_device rd;
-    std::mt19937 gen;
-
-public:
-    ReplayBuffer(size_t size) : max_size(size), gen(rd()) {}
-
-    void add(const Experience& exp) {
-        if (buffer.size() >= max_size) {
-            buffer.erase(buffer.begin());
-        }
-        buffer.push_back(exp);
-    }
-
-    std::vector<Experience> sample(size_t batch_size) {
-        std::vector<Experience> batch;
-        for (size_t i = 0; i < batch_size && i < buffer.size(); ++i) {
-            size_t index = std::uniform_int_distribution<>(0, buffer.size() - 1)(gen);
-            batch.push_back(buffer[index]);
-        }
-        return batch;
-    }
-
-    size_t size() const {
-        return buffer.size();
-    }
-};
-
-
-class QLearningAgent
-{
-private:
-  QNetwork qnetwork;
-  double epsilon;
-  double gamma;
-  double learning_rate;
-
-  ReplayBuffer replay_buffer;
-  size_t batch_size;
-
-public:
-  QLearningAgent(double eps = 1.0, double g = 0.99, double lr = 0.001, size_t buffer_size = 10000, size_t batch = 320)
-      : epsilon(eps), gamma(g), learning_rate(lr), replay_buffer(buffer_size), batch_size(batch) {}
-
-  int GetAction(const Eigen::MatrixXd &state)
-  {
-    // if (((double)rand() / RAND_MAX) < epsilon)
-    // {
-    //   if (epsilon > 0) epsilon -= 0.0001;
-    //   return rand() % 3; // 隨機探索
-    // }
-    // else
-    {
-      Eigen::MatrixXd q_values = qnetwork.GetQValues(state);
-      Eigen::MatrixXd::Index maxRow, maxCol;
-      q_values.maxCoeff(&maxRow, &maxCol);
-      return static_cast<int>(maxCol);
-    }
-  }
-
-  void Update(const Eigen::MatrixXd &state, int action, double reward, const Eigen::MatrixXd &next_state, bool done)
-  {
-    // 添加經驗到緩衝區
-    replay_buffer.add({state, action, reward, next_state, done});
-
-    // 如果緩衝區中的經驗不夠，就不進行學習
-    if (replay_buffer.size() < batch_size) return;
-
-    auto batch = replay_buffer.sample(batch_size);
-    batch.push_back({state,action, reward, next_state, done});
-
-    for (const auto &exp : batch) {
-      Eigen::MatrixXd q_values = qnetwork.GetQValues(exp.state);
-      Eigen::MatrixXd next_q_values = qnetwork.GetQValues(exp.next_state);
-
-      double target = exp.reward;
-      if (!exp.done) {
-        target += gamma * next_q_values.maxCoeff();
-      }
-
-      q_values(exp.action) = (1 - learning_rate) * q_values(exp.action) + learning_rate * target;
-
-      Eigen::MatrixXd input(1, 2);
-      input << exp.state;
-      Eigen::MatrixXd output(1, 3);
-      output << q_values;
-
-      qnetwork.Fit(input, output, 1, learning_rate, 1, 0);
-    }
-  }
-
-  void SaveModel(void) {
-    qnetwork.SaveModel("test");
-  }
-};
-
-
-int main()
+int RunGui()
 {
   InitWindow(screenWidth, screenHeight, "AI Training Environment");
   SetTargetFPS(60);
 
   RenderTexture2D renderTexture = LoadRenderTexture(screenWidth, screenHeight);
 
-  InitGame();
-
-  QLearningAgent agent;
-  double reward = 0;
-  double time = 0;
-  float angleDifference, distanceToGoal;
+  Environment env((unsigned int)std::random_device{}());
+  DqnAgent agent;
+  if (agent.Load()) {
+    agent.epsilon = 0.05;
+    agent.trainSteps = 30000;   // skip the exploration schedule for a trained model
+  }
+  EpisodeStats stats;
 
   while (!WindowShouldClose())
   {
-    // Get current state
-    CalculateDirectionToGoal(angleDifference, distanceToGoal);
-    Eigen::MatrixXd state(1, 2);
-    state << angleDifference, distanceToGoal;
+    // Move the goal by hand to test tracking.
+    if (IsKeyDown(KEY_LEFT))       env.goal.position.x -= 2;
+    else if (IsKeyDown(KEY_RIGHT)) env.goal.position.x += 2;
 
-    // Get action
-    int action = agent.GetAction(state);
-    int inputAction = 0;
+    if (IsKeyDown(KEY_UP))         env.goal.position.y += 2;
+    else if (IsKeyDown(KEY_DOWN))  env.goal.position.y -= 2;
 
-    if (action == 0)      inputAction = 0;
-    else if (action == 1) inputAction = MOVE_LEFT;
-    else if (action == 2) inputAction = MOVE_RIGHT;
-
-    if (IsKeyDown(KEY_LEFT))       goal.position.x -= 2;
-    else if (IsKeyDown(KEY_RIGHT)) goal.position.x += 2;
-
-    if (IsKeyDown(KEY_UP))         goal.position.y += 2;
-    else if (IsKeyDown(KEY_DOWN))  goal.position.y -= 2;
-
-    UpdatePlayer(inputAction | MOVE_FORWARD);
-
-    bool done = false;
-    if (CheckGoalReached())
-    {
-      done = true;
-      reward = 100;
-      InitGame();
+    int stepsThisFrame = IsKeyDown(KEY_F) ? 200 : 1;
+    for (int i = 0; i < stepsThisFrame; i++) {
+      TrainStep(env, agent, stats);
     }
-    else if (player.position.x <= wallThickness || player.position.x >= screenWidth - wallThickness ||
-             player.position.y <= wallThickness || player.position.y >= screenHeight - wallThickness)
-    {
-      done = true;
-      reward = -10; // 撞牆懲罰
-      InitGame();
-    }
-
-    // Get new state
-    float newAngleDifference, newDistanceToGoal;
-    CalculateDirectionToGoal(newAngleDifference, newDistanceToGoal);
-
-    if (!done) {
-      time += 0.01;
-      reward = -time;
-      // 計算獎勵
-      if (fabs(newAngleDifference) < 10) {
-        reward += 0.5;
-      }
-      else if (fabs(newAngleDifference) < fabs(angleDifference)) 
-        reward += 0;
-      else
-        reward += -20;
-      
-      if (newDistanceToGoal < distanceToGoal)
-        reward += 0.1;
-      else
-        reward += -1;
-    }
-    else {
-      time = 0;
-    }
-
-    Eigen::MatrixXd next_state(1, 2);
-
-    next_state << newAngleDifference, newDistanceToGoal;
-
-    // 更新Q-network
-    agent.Update(state, action, reward, next_state, done);
-
-    if (done) reward = 0;
 
     BeginTextureMode(renderTexture);
       ClearBackground(RAYWHITE);
-      DrawGame();
+      DrawGame(env);
     EndTextureMode();
 
     BeginDrawing();
       ClearBackground(RAYWHITE);
       DrawTextureEx(renderTexture.texture, (Vector2){0, 0}, 0, 1.0, RAYWHITE);
-      DrawText(("Reward: " + std::to_string(static_cast<double>(reward))).c_str(), 10, 70, 20, RED);
-      DrawText(("Angle to Goal: " + std::to_string(static_cast<int>(angleDifference)) + "°").c_str(), 10, 10, 20, BLACK);
-      DrawText(("Distance to Goal: " + std::to_string(static_cast<int>(distanceToGoal))).c_str(), 10, 40, 20, BLACK);      
+      DrawText(("Angle to Goal: " + std::to_string(static_cast<int>(env.AngleToGoal())) + "°").c_str(), 10, 10, 20, BLACK);
+      DrawText(("Distance to Goal: " + std::to_string(static_cast<int>(env.DistanceToGoal()))).c_str(), 10, 40, 20, BLACK);
+      DrawText(TextFormat("Episodes: %ld  Success(last 100): %.0f%%  Epsilon: %.2f",
+                          stats.episodes, stats.SuccessRate(), agent.epsilon), 10, 70, 20, RED);
+      DrawText("Hold F to fast-forward training", 10, 100, 20, DARKGRAY);
     EndDrawing();
   }
 
-  agent.SaveModel();
+  agent.Save();
 
+  UnloadRenderTexture(renderTexture);
   CloseWindow();
   return 0;
+}
+
+
+int main(int argc, char **argv)
+{
+  if (argc >= 3 && (strcmp(argv[1], "--train") == 0 || strcmp(argv[1], "--eval") == 0)) {
+    return RunHeadless(strcmp(argv[1], "--train") == 0, atol(argv[2]));
+  }
+  return RunGui();
 }

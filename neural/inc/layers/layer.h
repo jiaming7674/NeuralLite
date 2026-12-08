@@ -36,6 +36,8 @@ namespace Neural
       virtual Eigen::MatrixXd BackPropagation(const Eigen::MatrixXd& output_error, double learning_rate) = 0;
       // Writes the layer body (the LayerType tag is written by Network::SaveModel).
       virtual void SaveLayer(std::ofstream &outfile) = 0;
+      // Copies trainable parameters from a layer of the same type and shape.
+      virtual void CopyParametersFrom(const Layer& /*other*/) {}
   };
 }
 

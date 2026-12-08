@@ -40,6 +40,10 @@ namespace Neural
 
       const std::vector<double>& History() const { return m_error; }
 
+      // Copies all trainable parameters from a network with the same architecture
+      // (e.g. syncing a DQN target network). Optimizer state is not copied.
+      void CopyParametersFrom(const Network& other);
+
       void SaveModel(std::string name);
       static Network* LoadModel(std::string name);
   };

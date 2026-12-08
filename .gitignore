@@ -7,3 +7,7 @@ pre-out
 test-in
 test-out
 m.sh
+
+# model files written by the examples
+/test
+/game_model

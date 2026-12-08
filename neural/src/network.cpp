@@ -2,6 +2,7 @@
 #include <fstream>
 #include <chrono>
 #include <algorithm>
+#include <stdexcept>
 #include "network.h"
 #include "core.h"
 
@@ -157,6 +158,20 @@ vector<MatrixXd> Network::Predict(const MatrixXd& input_data)
     res.push_back(output.row(i));
   }
   return res;
+}
+
+
+void Network::CopyParametersFrom(const Network& other)
+{
+  if (other.m_layer.size() != m_layer.size()) {
+    throw invalid_argument("CopyParametersFrom: layer count differs");
+  }
+  for (size_t i = 0; i < m_layer.size(); i++) {
+    if (other.m_layer[i]->Type() != m_layer[i]->Type()) {
+      throw invalid_argument("CopyParametersFrom: layer type differs");
+    }
+    m_layer[i]->CopyParametersFrom(*other.m_layer[i]);
+  }
 }
 
 
