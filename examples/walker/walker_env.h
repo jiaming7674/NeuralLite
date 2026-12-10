@@ -70,11 +70,17 @@ public:
   int steps = 0;
   double stairHeight = 0.0;   // max rise of generated stairs; 0 = no stairs
   double slopeDegrees = 0.0;  // max angle of generated ramps; 0 = no ramps
+  // > 0: difficulty ramp. The first rampStart metres are flat, then stair rises and ramp
+  // angles grow linearly until they reach their maximum rampLength metres later, so each
+  // map is a small curriculum: harder ground is only met by a policy that gets that far.
+  double rampLength = 0.0;
+  static constexpr double rampStart = 5.0;
   std::vector<Side> side;   // per body
   int head = -1;            // humanoid only
 
-  WalkerEnv(int legs, unsigned seed, double stairHeight = 0.0, double slopeDegrees = 0.0)
-    : legs(legs), stairHeight(stairHeight), slopeDegrees(slopeDegrees),
+  WalkerEnv(int legs, unsigned seed, double stairHeight = 0.0, double slopeDegrees = 0.0,
+            double rampLength = 0.0)
+    : legs(legs), stairHeight(stairHeight), slopeDegrees(slopeDegrees), rampLength(rampLength),
       m_spec(legs == 1 ? HopperSpec() : HumanoidSpec()), m_rng(seed) { Reset(); }
 
   bool Humanoid() const { return legs == 2; }
@@ -232,6 +238,17 @@ private:
 
   // Flat start area, then a random sequence of stair flights and ramps, each going up
   // or down, separated by flat landings. Heights never go below 0.
+public:
+  // Fraction of the maximum stair rise / ramp angle used for features starting at x:
+  // 1 everywhere without a ramp; with one, a small floor right after the flat lead-in
+  // (so features are visible but easy), growing linearly to 1.
+  double Difficulty(double x) const
+  {
+    if (rampLength <= 0) return 1.0;
+    return std::clamp((x - rampStart) / rampLength, 0.1, 1.0);
+  }
+
+private:
   void GenerateTerrain()
   {
     Physics::Terrain &tr = world.terrain;
@@ -239,16 +256,19 @@ private:
     bool stairs = stairHeight > 0, ramps = slopeDegrees > 0;
     if (!stairs && !ramps) return;
     std::uniform_real_distribution<double> u(0, 1);
-    double x = 1.5 + 1.5 * u(m_rng);   // first feature starts 1.5 - 3 m ahead
+    // Without a difficulty ramp the first feature starts 1.5 - 3 m ahead; with one, after
+    // the flat lead-in.
+    double x = rampLength > 0 ? rampStart : 1.5 + 1.5 * u(m_rng);
     double h = 0;
     tr.AddPoint(-1e3, 0.0);
     tr.AddPoint(x, 0.0);
     while (x < 60) {
+      double level = Difficulty(x);
       bool up = h <= 0 || u(m_rng) < 0.5;
       bool useStairs = stairs && (!ramps || u(m_rng) < 0.5);
       if (useStairs) {
         int n = 3 + (int)(u(m_rng) * 5);                         // 3 - 7 steps per flight
-        double rise = stairHeight * (0.5 + 0.5 * u(m_rng));
+        double rise = level * stairHeight * (0.5 + 0.5 * u(m_rng));
         double tread = 0.3 + 0.15 * u(m_rng);
         for (int i = 0; i < n; i++) {
           h = up ? h + rise : std::max(0.0, h - rise);
@@ -258,7 +278,7 @@ private:
         tr.AddPoint(x, h);
       }
       else {
-        double angle = slopeDegrees * (0.4 + 0.6 * u(m_rng)) * M_PI / 180;
+        double angle = std::max(0.5, level * slopeDegrees * (0.4 + 0.6 * u(m_rng))) * M_PI / 180;
         double length = 2.0 + 3.0 * u(m_rng);                   // horizontal run, 2 - 5 m
         double dh = up ? length * std::tan(angle) : -std::min(length * std::tan(angle), h);
         x += std::fabs(dh) / std::tan(angle);

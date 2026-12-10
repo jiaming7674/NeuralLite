@@ -25,12 +25,16 @@ using namespace Neural;
 // Add --stairs H (metres, e.g. 0.15) and/or --slopes D (degrees, e.g. 12) to any mode for
 // random stairs and ramps; without them the ground is flat. The humanoid always observes
 // the ground ahead.
+// Add --ramp [L] (default 30 m) to make each map get harder with distance: flat for 5 m,
+// then stairs/ramps growing from 10% to the full --stairs/--slopes size over L metres.
+// Keep L within reach of a 20 s episode (~30-40 m at walking speed).
 // Add --seed N to make a run reproducible and keep its files apart (<model>_sN_*), so
 // several seeds can train side by side and the best one can be kept.
 
 static int g_legs = 2;
 static double g_stairs = 0.0;   // max stair rise (m); 0 = no stairs
 static double g_slopes = 0.0;   // max ramp angle (degrees); 0 = no ramps
+static double g_ramp = 0.0;     // --ramp [L]: difficulty grows over L metres; 0 = uniform
 
 static long g_seed = -1;        // --seed N: fixed RNG seed and model files named <model>_sN
 
@@ -107,7 +111,7 @@ struct EvalResult { double meanReturn, meanDistance, fallRate; };
 
 EvalResult Evaluate(RL::Td3Agent &agent, int episodes, unsigned seed = 12345)
 {
-  WalkerEnv env(g_legs, seed, g_stairs, g_slopes);
+  WalkerEnv env(g_legs, seed, g_stairs, g_slopes, g_ramp);
   EvalResult res = {0, 0, 0};
   for (int e = 0; e < episodes; e++) {
     env.Reset();
@@ -127,7 +131,7 @@ EvalResult Evaluate(RL::Td3Agent &agent, int episodes, unsigned seed = 12345)
 
 int RunHeadless(bool train, long count, bool resume)
 {
-  WalkerEnv env(g_legs, g_seed >= 0 ? 1000 + (unsigned)g_seed : 1, g_stairs, g_slopes);
+  WalkerEnv env(g_legs, g_seed >= 0 ? 1000 + (unsigned)g_seed : 1, g_stairs, g_slopes, g_ramp);
   RL::Td3Agent agent(WalkerTd3Config(env));
   const char *prefix = ModelPrefix();
 
@@ -315,6 +319,27 @@ int RunChecks()
     check(finite && !env.world.terrain.Flat(), "humanoid on stairs + ramps: finite observations", finite);
   }
 
+  // 6. Difficulty ramp: flat lead-in, then small stairs near the start and full-size
+  //    ones once the ramp is complete (largest riser per region, over several maps).
+  {
+    printf("[difficulty ramp]\n");
+    double leadIn = 0, early = 0, late = 0;
+    for (unsigned seed = 0; seed < 10; seed++) {
+      WalkerEnv env(2, 100 + seed, 0.15, 0.0, 30.0);
+      const std::vector<Physics::Vec2> &pts = env.world.terrain.points;
+      for (size_t k = 1; k < pts.size(); k++) {
+        if (pts[k].x != pts[k - 1].x) continue;   // risers only
+        double rise = fabs(pts[k].y - pts[k - 1].y), x = pts[k].x;
+        if (x < WalkerEnv::rampStart) leadIn = std::max(leadIn, rise);
+        else if (x < WalkerEnv::rampStart + 10) early = std::max(early, rise);
+        else if (x > WalkerEnv::rampStart + 30) late = std::max(late, rise);
+      }
+    }
+    check(leadIn == 0, "flat lead-in: largest riser in the first 5 m (m)", leadIn);
+    check(early < 0.4 * 0.15, "first 10 m of the ramp: largest riser (m, < 0.06)", early);
+    check(late > 0.6 * 0.15, "after the ramp: largest riser (m, > 0.09)", late);
+  }
+
   printf("%d physics checks failed\n", failed);
   return failed;
 }
@@ -386,7 +411,7 @@ int RunGui()
   InitWindow(screenWidth, screenHeight, g_legs == 1 ? "Hopper TD3" : "Humanoid TD3");
   SetTargetFPS(50);   // matches the 0.02 s control step
 
-  WalkerEnv env(g_legs, (unsigned)std::random_device{}(), g_stairs, g_slopes);
+  WalkerEnv env(g_legs, (unsigned)std::random_device{}(), g_stairs, g_slopes, g_ramp);
   RL::Td3Agent agent(WalkerTd3Config(env));
   bool learning = !agent.Load(ModelPrefix());
   EpisodeStats stats;
@@ -488,6 +513,13 @@ int main(int argc, char **argv)
     else if (strcmp(argv[i], "--check") == 0) mode = 3;
     else if (strcmp(argv[i], "--stairs") == 0 && i + 1 < argc) g_stairs = atof(argv[++i]);
     else if (strcmp(argv[i], "--slopes") == 0 && i + 1 < argc) g_slopes = atof(argv[++i]);
+    else if (strcmp(argv[i], "--ramp") == 0) {
+      // Optional length in metres; a bare --ramp uses 30 m.
+      char *end = nullptr;
+      double v = i + 1 < argc ? strtod(argv[i + 1], &end) : 0.0;
+      if (end != nullptr && end != argv[i + 1] && *end == 0 && v > 0) { g_ramp = v; i++; }
+      else g_ramp = 30.0;
+    }
     else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) g_seed = atol(argv[++i]);
     else if (strcmp(argv[i], "--train") == 0 && i + 1 < argc) { mode = 1; count = atol(argv[++i]); }
     else if (strcmp(argv[i], "--eval") == 0 && i + 1 < argc) { mode = 2; count = atol(argv[++i]); }
