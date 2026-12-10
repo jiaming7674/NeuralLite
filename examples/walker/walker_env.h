@@ -74,6 +74,15 @@ public:
   // angles grow linearly until they reach their maximum rampLength metres later, so each
   // map is a small curriculum: harder ground is only met by a policy that gets that far.
   double rampLength = 0.0;
+  // > 0: reward a human-like gait (humanoid only), up to gaitWeight per step, split
+  // evenly between
+  //   legs: the hips swing in anti-phase (hip0 ~ -hip1), i.e. the legs alternate, and
+  //   arms: each arm swings opposite to the leg on its own side (shoulder ~ -armSwingGain * hip).
+  // Without it the policy is free to hop on one leg with the other trailing and the arms
+  // pinned back as counterweights; arm swing does little for balance in 2D and costs effort.
+  double gaitWeight = 0.0;
+  static constexpr double armSwingGain = 1.0;
+  static constexpr double gaitScale = 0.5;   // squared error (rad^2) at which a match is exp(-1)
   static constexpr double rampStart = 5.0;
   std::vector<Side> side;   // per body
   int head = -1;            // humanoid only
@@ -205,9 +214,35 @@ public:
     StepResult r;
     r.terminal = Fallen();
     r.reward = speed + 1.0 - 1e-3 * action.squaredNorm();   // forward speed + alive bonus - effort
+    if (gaitWeight > 0) r.reward += gaitWeight * 0.5 * (LegMatch() + ArmMatch());
     if (r.terminal) r.reward -= 1.0;                          // no alive bonus for the fatal step
     r.truncated = !r.terminal && steps >= maxSteps;
     return r;
+  }
+
+  // Shoulder angle of arm l (0 near, 1 far); positive = arm forward. Humanoid only.
+  double ShoulderAngle(int l) const { return world.JointAngle(m_joints[6 + 2 * l]); }
+  double HipAngle(int l) const { return world.JointAngle(m_joints[3 * l]); }
+
+  // 1 when both arms swing exactly opposite to their own-side legs, falling towards 0
+  // as they deviate (exp of the mean squared error over gaitScale). 1 for the hopper.
+  double ArmMatch() const
+  {
+    if (!Humanoid()) return 1.0;
+    double err = 0;
+    for (int l = 0; l < 2; l++) {
+      double d = ShoulderAngle(l) + armSwingGain * HipAngle(l);
+      err += d * d / 2;
+    }
+    return std::exp(-err / gaitScale);
+  }
+
+  // 1 when the hips are in exact anti-phase (the legs alternate). 1 for the hopper.
+  double LegMatch() const
+  {
+    if (!Humanoid()) return 1.0;
+    double d = HipAngle(0) + HipAngle(1);
+    return std::exp(-d * d / gaitScale);
   }
 
   bool Fallen() const

@@ -34,6 +34,7 @@ using namespace Neural;
 static int g_legs = 2;
 static double g_stairs = 0.0;   // max stair rise (m); 0 = no stairs
 static double g_slopes = 0.0;   // max ramp angle (degrees); 0 = no ramps
+static double g_gait = 0.0;     // --gait W: human-like gait reward weight per step; 0 = off
 static double g_ramp = 0.0;     // --ramp [L]: difficulty grows over L metres; 0 = uniform
 
 static long g_seed = -1;        // --seed N: fixed RNG seed and model files named <model>_sN
@@ -107,31 +108,55 @@ void TrainStep(WalkerEnv &env, RL::Td3Agent &agent, EpisodeStats &stats)
   }
 }
 
-struct EvalResult { double meanReturn, meanDistance, fallRate; };
+// armAmplitude / legAmplitude: std of the near shoulder / far hip angle over an episode
+// (rad), averaged; armMatch / legMatch: mean WalkerEnv::ArmMatch() / LegMatch() over all
+// steps (1 = arms swing opposite to the legs / the legs alternate).
+struct EvalResult { double meanReturn, meanDistance, fallRate, armAmplitude, armMatch, legAmplitude, legMatch; };
 
 EvalResult Evaluate(RL::Td3Agent &agent, int episodes, unsigned seed = 12345)
 {
   WalkerEnv env(g_legs, seed, g_stairs, g_slopes, g_ramp);
-  EvalResult res = {0, 0, 0};
+  env.gaitWeight = g_gait;
+  EvalResult res = {0, 0, 0, 0, 0, 0, 0};
+  long totalSteps = 0;
   for (int e = 0; e < episodes; e++) {
     env.Reset();
+    double sum = 0, sumSq = 0, hsum = 0, hsumSq = 0;
+    int n = 0;
     while (true) {
       WalkerEnv::StepResult r = env.Step(agent.Act(env.Observe(), false));
       res.meanReturn += r.reward;
+      if (env.Humanoid()) {
+        double q = env.ShoulderAngle(0);
+        double h = env.HipAngle(1);
+        sum += q; sumSq += q * q; hsum += h; hsumSq += h * h; n++;
+        res.armMatch += env.ArmMatch();
+        res.legMatch += env.LegMatch();
+        totalSteps++;
+      }
       if (r.terminal) res.fallRate += 1;
       if (r.terminal || r.truncated) break;
     }
     res.meanDistance += env.TorsoX();
+    if (n > 0) {
+      res.armAmplitude += std::sqrt(std::max(0.0, sumSq / n - (sum / n) * (sum / n)));
+      res.legAmplitude += std::sqrt(std::max(0.0, hsumSq / n - (hsum / n) * (hsum / n)));
+    }
   }
   res.meanReturn /= episodes;
   res.meanDistance /= episodes;
   res.fallRate = 100.0 * res.fallRate / episodes;
+  res.armAmplitude /= episodes;
+  res.legAmplitude /= episodes;
+  res.armMatch = totalSteps ? res.armMatch / totalSteps : 1.0;
+  res.legMatch = totalSteps ? res.legMatch / totalSteps : 1.0;
   return res;
 }
 
 int RunHeadless(bool train, long count, bool resume)
 {
   WalkerEnv env(g_legs, g_seed >= 0 ? 1000 + (unsigned)g_seed : 1, g_stairs, g_slopes, g_ramp);
+  env.gaitWeight = g_gait;
   RL::Td3Agent agent(WalkerTd3Config(env));
   const char *prefix = ModelPrefix();
 
@@ -150,15 +175,16 @@ int RunHeadless(bool train, long count, bool resume)
         EvalResult ev = Evaluate(agent, 5, (unsigned)t);
         // Rank checkpoints by distance, but a policy that falls is worth less.
         double score = ev.meanDistance - 0.1 * ev.fallRate;
+        if (g_gait > 0) score += 10.0 * (ev.armMatch + ev.legMatch);   // with --gait, prefer the human-like gait
         if (score > best) {
           best = score;
           agent.Save(prefix);
         }
         double mins = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / 60;
         printf("step %7ld | %5.1f min | episodes %5ld | last-20 return %7.1f dist %6.2f m"
-               " | greedy dist %6.2f m falls %3.0f%% | best %6.2f\n",
+               " | greedy dist %6.2f m falls %3.0f%% | arm %.2f rad %.2f leg %.2f rad %.2f | best %6.2f\n",
                t, mins, stats.episodes, EpisodeStats::Mean(stats.returns), EpisodeStats::Mean(stats.distances),
-               ev.meanDistance, ev.fallRate, best);
+               ev.meanDistance, ev.fallRate, ev.armAmplitude, ev.armMatch, ev.legAmplitude, ev.legMatch, best);
         fflush(stdout);
       }
     }
@@ -173,6 +199,8 @@ int RunHeadless(bool train, long count, bool resume)
   EvalResult ev = Evaluate(agent, (int)count);
   printf("greedy evaluation over %ld episodes (%.0f s each): mean distance %.2f m, falls %.0f%%, mean return %.1f\n",
          count, WalkerEnv::maxSteps * WalkerEnv::controlDt, ev.meanDistance, ev.fallRate, ev.meanReturn);
+  if (g_legs == 2) printf("gait: arm swing %.3f rad (std of shoulder angle), arm match %.2f | far-leg swing %.3f rad, leg alternation %.2f\n",
+                          ev.armAmplitude, ev.armMatch, ev.legAmplitude, ev.legMatch);
   return 0;
 }
 
@@ -412,6 +440,7 @@ int RunGui()
   SetTargetFPS(50);   // matches the 0.02 s control step
 
   WalkerEnv env(g_legs, (unsigned)std::random_device{}(), g_stairs, g_slopes, g_ramp);
+  env.gaitWeight = g_gait;
   RL::Td3Agent agent(WalkerTd3Config(env));
   bool learning = !agent.Load(ModelPrefix());
   EpisodeStats stats;
@@ -521,6 +550,7 @@ int main(int argc, char **argv)
       else g_ramp = 30.0;
     }
     else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) g_seed = atol(argv[++i]);
+    else if (strcmp(argv[i], "--gait") == 0 && i + 1 < argc) g_gait = atof(argv[++i]);
     else if (strcmp(argv[i], "--train") == 0 && i + 1 < argc) { mode = 1; count = atol(argv[++i]); }
     else if (strcmp(argv[i], "--eval") == 0 && i + 1 < argc) { mode = 2; count = atol(argv[++i]); }
   }
