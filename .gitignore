@@ -11,3 +11,4 @@ m.sh
 # model files written by the examples
 /test
 /game_model
+/spiral_model

@@ -192,6 +192,58 @@ static Network* BuildNet()
 }
 
 
+// Random one-hot labels: rows x classes.
+static MatrixXd RandomOneHot(int rows, int classes)
+{
+  MatrixXd y = MatrixXd::Zero(rows, classes);
+  for (int i = 0; i < rows; i++) {
+    y(i, std::uniform_int_distribution<int>(0, classes - 1)(Core::Rng())) = 1.0;
+  }
+  return y;
+}
+
+
+// Loss::ComputeDerivative matches finite differences of Loss::Compute, and the
+// fused SoftmaxCrossEntropy equals Softmax + CrossEntropy.
+static void TestLossGradients()
+{
+  printf("[loss gradients]\n");
+  MatrixXd y = RandomOneHot(6, 4);
+  MatrixXd y_soft = Core::RandomMatrix(6, 4, -1, 1);   // MSE targets need not be one-hot
+  MatrixXd logits = Core::RandomMatrix(6, 4, -2, 2);
+  MatrixXd probs = Softmax().Compute(logits);
+
+  struct Case { const char* name; Loss* loss; MatrixXd target; MatrixXd pred; };
+  Case cases[] = {
+    { "Mse", new Mse(), y_soft, logits },
+    { "CrossEntropy", new CrossEntropy(), y, probs },
+    { "SoftmaxCrossEntropy", new SoftmaxCrossEntropy(), y, logits },
+  };
+  for (Case& c : cases) {
+    MatrixXd analytic = c.loss->ComputeDerivative(c.target, c.pred);
+    MatrixXd numeric = NumericGrad(c.pred, [&](const MatrixXd& p) { return c.loss->Compute(c.target, p); });
+    double err = RelError(analytic, numeric);
+    CHECK(err < 1e-6, "%s rel error %g", c.name, err);
+    delete c.loss;
+  }
+
+  CrossEntropy ce;
+  SoftmaxCrossEntropy sce;
+  double diff = fabs(ce.Compute(y, probs) - sce.Compute(y, logits));
+  CHECK(diff < 1e-12, "fused loss differs by %g", diff);
+
+  // Back-propagating CrossEntropy through Softmax gives the fused gradient.
+  MatrixXd through = Softmax().Backward(logits, ce.ComputeDerivative(y, probs));
+  double gerr = RelError(through, sce.ComputeDerivative(y, logits));
+  CHECK(gerr < 1e-9, "softmax+CE gradient vs fused rel error %g", gerr);
+
+  // Huge logits must not overflow.
+  MatrixXd big = logits * 1000;
+  double l = sce.Compute(y, big);
+  CHECK(std::isfinite(l) && sce.ComputeDerivative(y, big).allFinite(), "fused loss overflowed: %g", l);
+}
+
+
 // 5. SaveModel / LoadModel round-trip gives identical predictions.
 static void TestSaveLoad()
 {
@@ -294,6 +346,7 @@ int main()
   TestActivationGradients();
   TestFcLayerGradients();
   TestNetworkGradient();
+  TestLossGradients();
   TestSaveLoad();
   TestReproducibility();
   TestPredictAndCopy();
