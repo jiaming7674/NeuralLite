@@ -25,12 +25,22 @@ using namespace Neural;
 // Add --stairs H (metres, e.g. 0.15) and/or --slopes D (degrees, e.g. 12) to any mode for
 // random stairs and ramps; without them the ground is flat. The humanoid always observes
 // the ground ahead.
+// Add --seed N to make a run reproducible and keep its files apart (<model>_sN_*), so
+// several seeds can train side by side and the best one can be kept.
 
 static int g_legs = 2;
 static double g_stairs = 0.0;   // max stair rise (m); 0 = no stairs
 static double g_slopes = 0.0;   // max ramp angle (degrees); 0 = no ramps
 
-const char *ModelPrefix() { return g_legs == 1 ? "hopper_model" : "humanoid_model"; }
+static long g_seed = -1;        // --seed N: fixed RNG seed and model files named <model>_sN
+
+const char *ModelPrefix()
+{
+  static std::string name;
+  name = std::string(g_legs == 1 ? "hopper_model" : "humanoid_model") +
+         (g_seed >= 0 ? "_s" + std::to_string(g_seed) : "");
+  return name.c_str();
+}
 
 RL::Td3Config WalkerTd3Config(const WalkerEnv &env)
 {
@@ -117,7 +127,7 @@ EvalResult Evaluate(RL::Td3Agent &agent, int episodes, unsigned seed = 12345)
 
 int RunHeadless(bool train, long count, bool resume)
 {
-  WalkerEnv env(g_legs, 1, g_stairs, g_slopes);
+  WalkerEnv env(g_legs, g_seed >= 0 ? 1000 + (unsigned)g_seed : 1, g_stairs, g_slopes);
   RL::Td3Agent agent(WalkerTd3Config(env));
   const char *prefix = ModelPrefix();
 
@@ -477,9 +487,11 @@ int main(int argc, char **argv)
     else if (strcmp(argv[i], "--check") == 0) mode = 3;
     else if (strcmp(argv[i], "--stairs") == 0 && i + 1 < argc) g_stairs = atof(argv[++i]);
     else if (strcmp(argv[i], "--slopes") == 0 && i + 1 < argc) g_slopes = atof(argv[++i]);
+    else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) g_seed = atol(argv[++i]);
     else if (strcmp(argv[i], "--train") == 0 && i + 1 < argc) { mode = 1; count = atol(argv[++i]); }
     else if (strcmp(argv[i], "--eval") == 0 && i + 1 < argc) { mode = 2; count = atol(argv[++i]); }
   }
+  if (g_seed >= 0) Core::Seed((unsigned)g_seed);   // weight init, exploration noise, replay sampling
   if (mode == 3) return RunChecks();
   if (mode == 1 || mode == 2) return RunHeadless(mode == 1, count, resume);
   return RunGui();
