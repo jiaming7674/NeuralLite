@@ -34,10 +34,17 @@ namespace Neural
       virtual Eigen::MatrixXd FeedForward(const Eigen::MatrixXd& input) = 0;
       // output_error: dL/d(output). Updates parameters, returns dL/d(input).
       virtual Eigen::MatrixXd BackPropagation(const Eigen::MatrixXd& output_error, double learning_rate) = 0;
+      // dL/d(input) for the last FeedForward, without touching parameters or optimizer state.
+      // Parameter-free layers can rely on the default.
+      virtual Eigen::MatrixXd InputGradient(const Eigen::MatrixXd& output_error) {
+        return BackPropagation(output_error, 0.0);
+      }
       // Writes the layer body (the LayerType tag is written by Network::SaveModel).
       virtual void SaveLayer(std::ofstream &outfile) = 0;
       // Copies trainable parameters from a layer of the same type and shape.
       virtual void CopyParametersFrom(const Layer& /*other*/) {}
+      // Polyak averaging: params = tau * other + (1 - tau) * params.
+      virtual void SoftUpdateFrom(const Layer& /*other*/, double /*tau*/) {}
   };
 }
 

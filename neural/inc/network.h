@@ -34,9 +34,17 @@ namespace Neural
       double Evaluate(const Eigen::MatrixXd& x_test, const Eigen::MatrixXd& y_test);
 
       // Forward pass for a whole matrix at once: returns samples x outputs.
+      // Layers keep this pass's inputs, so Backward / InputGradient can follow it.
       Eigen::MatrixXd PredictBatch(const Eigen::MatrixXd& input_data);
       // Same, split into one 1 x outputs matrix per sample.
       std::vector<Eigen::MatrixXd> Predict(const Eigen::MatrixXd& input_data);
+
+      // Back-propagates dL/d(output) for the last PredictBatch, updating every layer's
+      // parameters with learning_rate. Returns dL/d(input). Use it to train with a
+      // gradient that doesn't come from the attached Loss (e.g. a policy gradient).
+      Eigen::MatrixXd Backward(const Eigen::MatrixXd& output_grad, double learning_rate);
+      // dL/d(input) for the last PredictBatch; parameters and optimizer state are untouched.
+      Eigen::MatrixXd InputGradient(const Eigen::MatrixXd& output_grad);
 
       const std::vector<double>& History() const { return m_error; }
 
@@ -46,6 +54,8 @@ namespace Neural
       // Copies all trainable parameters from a network with the same architecture
       // (e.g. syncing a DQN target network). Optimizer state is not copied.
       void CopyParametersFrom(const Network& other);
+      // Target-network Polyak update: params = tau * other + (1 - tau) * params.
+      void SoftUpdateFrom(const Network& other, double tau);
 
       void SaveModel(std::string name);
       static Network* LoadModel(std::string name);

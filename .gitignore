@@ -13,3 +13,4 @@ m.sh
 /game_model
 /spiral_model
 /cartpole_model
+/pendulum_model_*

@@ -318,6 +318,67 @@ static void TestPredictAndCopy()
 }
 
 
+// Network::Backward / InputGradient / SoftUpdateFrom (used by actor-critic agents).
+static void TestExternalGradientApi()
+{
+  printf("[backward / input gradient / soft update]\n");
+  MatrixXd x = Core::RandomMatrix(6, 2, -1, 1);
+  MatrixXd y = Core::RandomMatrix(6, 3, 0, 1);
+
+  // InputGradient matches finite differences of L = sum(g .* net(x)).
+  Network* net = BuildNet();
+  MatrixXd g = Core::RandomMatrix(6, 3, -1, 1);
+  MatrixXd numeric = NumericGrad(x, [&](const MatrixXd& xx) {
+    return (net->PredictBatch(xx).array() * g.array()).sum();
+  });
+  net->PredictBatch(x);
+  MatrixXd analytic = net->InputGradient(g);
+  CHECK(RelError(analytic, numeric) < 1e-6, "InputGradient rel error %g", RelError(analytic, numeric));
+
+  // InputGradient leaves parameters and Adam state alone: a twin network that never
+  // called it trains identically afterwards.
+  Network* a = BuildNet();
+  Network* b = BuildNet();
+  b->CopyParametersFrom(*a);
+  a->UseOptimizer(new Adam());
+  b->UseOptimizer(new Adam());
+  for (int i = 0; i < 3; i++) {
+    a->PredictBatch(x);
+    a->InputGradient(g);
+  }
+  CHECK(a->PredictBatch(x) == b->PredictBatch(x), "InputGradient changed the parameters");
+  Core::Seed(7); a->Fit(x, y, 3, 0.01, 6, 0);
+  Core::Seed(7); b->Fit(x, y, 3, 0.01, 6, 0);
+  CHECK(a->PredictBatch(x) == b->PredictBatch(x), "InputGradient disturbed the optimizer state");
+
+  // Backward with the loss derivative is exactly one Fit step (batch = all rows, no shuffle effect).
+  Network* c = BuildNet();
+  Network* d = BuildNet();
+  d->CopyParametersFrom(*c);
+  Mse mse;
+  MatrixXd out = c->PredictBatch(x);
+  c->Backward(mse.ComputeDerivative(y, out), 0.1);
+  d->Fit(x, y, 1, 0.1, 6, 0);
+  double err = RelError(c->PredictBatch(x), d->PredictBatch(x));
+  CHECK(err < 1e-12, "Backward vs Fit rel error %g", err);
+
+  // SoftUpdateFrom: tau = 0 keeps, tau = 1 copies, tau = 0.25 interpolates.
+  Network* src = BuildNet();
+  Network* dst = BuildNet();
+  MatrixXd w_src = dynamic_cast<Fc_Layer*>(src->GetLayer(0))->Weights();
+  MatrixXd w_dst = dynamic_cast<Fc_Layer*>(dst->GetLayer(0))->Weights();
+  dst->SoftUpdateFrom(*src, 0.0);
+  CHECK(dynamic_cast<Fc_Layer*>(dst->GetLayer(0))->Weights() == w_dst, "tau=0 changed weights");
+  dst->SoftUpdateFrom(*src, 0.25);
+  MatrixXd expect = 0.25 * w_src + 0.75 * w_dst;
+  CHECK(RelError(dynamic_cast<Fc_Layer*>(dst->GetLayer(0))->Weights(), expect) < 1e-12, "tau=0.25 wrong");
+  dst->SoftUpdateFrom(*src, 1.0);
+  CHECK(dst->PredictBatch(x) == src->PredictBatch(x), "tau=1 did not copy");
+
+  delete net; delete a; delete b; delete c; delete d; delete src; delete dst;
+}
+
+
 // 8. XOR converges with a fixed seed.
 static void TestXorConverges()
 {
@@ -350,6 +411,7 @@ int main()
   TestSaveLoad();
   TestReproducibility();
   TestPredictAndCopy();
+  TestExternalGradientApi();
   TestXorConverges();
 
   printf("\n%d checks, %d failed\n", g_checks, g_failed);

@@ -12,6 +12,7 @@
 #include <vector>
 #include "network.h"
 #include "core.h"
+#include "replay_buffer.h"
 
 namespace RL
 {
@@ -23,33 +24,6 @@ namespace RL
     Eigen::RowVectorXd next_state;
     bool terminal;   // true end of the episode: no bootstrapping from next_state
   };
-
-  // Fixed-size ring buffer of transitions.
-  class ReplayBuffer
-  {
-  private:
-    std::vector<Experience> m_buffer;
-    size_t m_capacity;
-    size_t m_next = 0;
-
-  public:
-    explicit ReplayBuffer(size_t capacity) : m_capacity(capacity) { m_buffer.reserve(capacity); }
-
-    void Add(const Experience &exp)
-    {
-      if (m_buffer.size() < m_capacity) m_buffer.push_back(exp);
-      else m_buffer[m_next] = exp;
-      m_next = (m_next + 1) % m_capacity;
-    }
-
-    const Experience &Sample() const
-    {
-      return m_buffer[std::uniform_int_distribution<size_t>(0, m_buffer.size() - 1)(Neural::Core::Rng())];
-    }
-
-    size_t Size() const { return m_buffer.size(); }
-  };
-
 
   struct DqnConfig
   {
@@ -161,7 +135,7 @@ namespace RL
     DqnConfig m_cfg;
     std::unique_ptr<Neural::Network> m_online;
     std::unique_ptr<Neural::Network> m_target;
-    ReplayBuffer m_buffer;
+    ReplayBuffer<Experience> m_buffer;
 
     Neural::Network *Build() const
     {

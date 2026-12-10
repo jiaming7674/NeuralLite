@@ -98,10 +98,7 @@ void Network::Fit(Eigen::MatrixXd x_train, Eigen::MatrixXd y_train, int epochs, 
       err += this->m_loss->Compute(y_batch, output);
 
       // Backward pass
-      Eigen::MatrixXd error = this->m_loss->ComputeDerivative(y_batch, output);
-      for (int k = (int)m_layer.size() - 1; k >= 0; k--) {
-        error = m_layer[k]->BackPropagation(error, learning_rate);
-      }
+      Backward(this->m_loss->ComputeDerivative(y_batch, output), learning_rate);
 
       if (verbose >= 2) {
         cout << "\rBatch " << b + 1 << "/" << batches
@@ -158,6 +155,40 @@ vector<MatrixXd> Network::Predict(const MatrixXd& input_data)
     res.push_back(output.row(i));
   }
   return res;
+}
+
+
+MatrixXd Network::Backward(const MatrixXd& output_grad, double learning_rate)
+{
+  MatrixXd error = output_grad;
+  for (int k = (int)m_layer.size() - 1; k >= 0; k--) {
+    error = m_layer[k]->BackPropagation(error, learning_rate);
+  }
+  return error;
+}
+
+
+MatrixXd Network::InputGradient(const MatrixXd& output_grad)
+{
+  MatrixXd error = output_grad;
+  for (int k = (int)m_layer.size() - 1; k >= 0; k--) {
+    error = m_layer[k]->InputGradient(error);
+  }
+  return error;
+}
+
+
+void Network::SoftUpdateFrom(const Network& other, double tau)
+{
+  if (other.m_layer.size() != m_layer.size()) {
+    throw invalid_argument("SoftUpdateFrom: layer count differs");
+  }
+  for (size_t i = 0; i < m_layer.size(); i++) {
+    if (other.m_layer[i]->Type() != m_layer[i]->Type()) {
+      throw invalid_argument("SoftUpdateFrom: layer type differs");
+    }
+    m_layer[i]->SoftUpdateFrom(*other.m_layer[i], tau);
+  }
 }
 
 

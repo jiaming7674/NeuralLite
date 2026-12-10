@@ -68,6 +68,15 @@ MatrixXd Fc_Layer::BackPropagation(const MatrixXd& output_error, double learning
 }
 
 
+MatrixXd Fc_Layer::InputGradient(const MatrixXd& output_error)
+{
+  MatrixXd delta = (this->p_activation != nullptr)
+                     ? this->p_activation->Backward(this->m_net_sum, output_error)
+                     : output_error;
+  return delta * m_weights.transpose();
+}
+
+
 void Fc_Layer::SaveLayer(ofstream &outfile)
 {
   // write activation type
@@ -122,6 +131,14 @@ void Fc_Layer::CopyParametersFrom(const Layer& other)
   const Fc_Layer& o = dynamic_cast<const Fc_Layer&>(other);
   this->m_weights = o.m_weights;
   this->m_bias = o.m_bias;
+}
+
+
+void Fc_Layer::SoftUpdateFrom(const Layer& other, double tau)
+{
+  const Fc_Layer& o = dynamic_cast<const Fc_Layer&>(other);
+  this->m_weights = tau * o.m_weights + (1 - tau) * this->m_weights;
+  this->m_bias = tau * o.m_bias + (1 - tau) * this->m_bias;
 }
 
 
