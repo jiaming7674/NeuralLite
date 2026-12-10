@@ -63,7 +63,7 @@ make MAIN=tests   # run the unit tests
 make MAIN=spiral  # spiral classification demo (./run.exe --train 300 for headless)
 make MAIN=cartpole  # CartPole DQN (./run.exe --train 100000, then ./run.exe for the GUI)
 make MAIN=pendulum  # Pendulum swing-up TD3 (./run.exe --train 30000, then ./run.exe)
-make MAIN=walker    # 2D humanoid walking with TD3 (./run.exe --train 500000; --hopper for one leg; --stairs 0.15)
+make MAIN=walker    # 2D humanoid walking with TD3 (./run.exe --train 500000; --hopper for one leg; --stairs 0.15 --slopes 12)
 ./run
 ```
 
