@@ -11,6 +11,7 @@
 #include <vector>
 #include "network.h"
 #include "core.h"
+#include "rl/dqn.h"
 
 using namespace Neural;
 
@@ -184,144 +185,31 @@ private:
 
 // ---------------------------------------------------------------- agent
 
-struct Experience
+using RL::DqnAgent;
+
+// Q-network and hyper-parameters for this game (see examples/rl/dqn.h).
+RL::DqnConfig GameDqnConfig()
 {
-  Eigen::RowVectorXd state;
-  int action;
-  double reward;
-  Eigen::RowVectorXd next_state;
-  bool terminal;
-};
-
-// Fixed-size ring buffer of transitions.
-class ReplayBuffer
-{
-private:
-  std::vector<Experience> m_buffer;
-  size_t m_capacity;
-  size_t m_next = 0;
-
-public:
-  explicit ReplayBuffer(size_t capacity) : m_capacity(capacity) { m_buffer.reserve(capacity); }
-
-  void Add(const Experience &exp)
-  {
-    if (m_buffer.size() < m_capacity) m_buffer.push_back(exp);
-    else m_buffer[m_next] = exp;
-    m_next = (m_next + 1) % m_capacity;
-  }
-
-  const Experience &Sample() const
-  {
-    return m_buffer[std::uniform_int_distribution<size_t>(0, m_buffer.size() - 1)(Core::Rng())];
-  }
-
-  size_t Size() const { return m_buffer.size(); }
-};
-
-
-// Double DQN with a periodically synced target network.
-class DqnAgent
-{
-public:
-  double epsilon = 1.0;
-  long trainSteps = 0;
-
-  DqnAgent() : m_online(BuildNetwork()), m_target(BuildNetwork()), m_buffer(50000)
-  {
-    m_online->UseOptimizer(new Adam());
-    m_target->CopyParametersFrom(*m_online);
-  }
-
-  static std::unique_ptr<Network> BuildNetwork()
-  {
-    std::unique_ptr<Network> net(new Network());
+  RL::DqnConfig cfg;
+  cfg.stateSize = stateSize;
+  cfg.actionCount = ACTION_COUNT;
+  cfg.buildNetwork = [] {
+    Network *net = new Network();
     net->Add(new Fc_Layer(stateSize, 64, ActivationType::TANH));
     net->Add(new Fc_Layer(64, 64, ActivationType::LEAKY_RELU));
     net->Add(new Fc_Layer(64, ACTION_COUNT, ActivationType::NONE));
-    net->Use(new Mse());
     return net;
-  }
-
-  int Act(const Eigen::RowVectorXd &state, bool greedy)
-  {
-    if (!greedy && std::uniform_real_distribution<>(0, 1)(Core::Rng()) < epsilon) {
-      return std::uniform_int_distribution<>(0, ACTION_COUNT - 1)(Core::Rng());
-    }
-    Eigen::Index best;
-    m_online->PredictBatch(state).row(0).maxCoeff(&best);
-    return (int)best;
-  }
-
-  void Remember(const Experience &exp) { m_buffer.Add(exp); }
-
-  // One gradient step on a replay mini-batch.
-  void Train()
-  {
-    if (m_buffer.Size() < warmup) return;
-
-    std::vector<const Experience*> batch(batchSize);
-    Eigen::MatrixXd states(batchSize, stateSize), next_states(batchSize, stateSize);
-    for (int i = 0; i < batchSize; i++) {
-      batch[i] = &m_buffer.Sample();
-      states.row(i) = batch[i]->state;
-      next_states.row(i) = batch[i]->next_state;
-    }
-
-    // Targets equal current predictions except for the action taken, so only
-    // that output receives a gradient.
-    Eigen::MatrixXd targets = m_online->PredictBatch(states);
-    Eigen::MatrixXd next_online = m_online->PredictBatch(next_states);
-    Eigen::MatrixXd next_target = m_target->PredictBatch(next_states);
-
-    for (int i = 0; i < batchSize; i++) {
-      double y = batch[i]->reward;
-      if (!batch[i]->terminal) {
-        Eigen::Index best;
-        next_online.row(i).maxCoeff(&best);           // online net picks the action,
-        y += gamma * next_target(i, best);            // target net evaluates it
-      }
-      targets(i, batch[i]->action) = y;
-    }
-
-    m_online->Fit(states, targets, 1, learningRate, batchSize, 0);
-
-    trainSteps++;
-    epsilon = std::max(epsilonMin, 1.0 - (1.0 - epsilonMin) * trainSteps / epsilonDecaySteps);
-    if (trainSteps % targetSyncSteps == 0) {
-      m_target->CopyParametersFrom(*m_online);
-    }
-  }
-
-  void Save() { m_online->SaveModel(modelFile); }
-
-  bool Load()
-  {
-    std::ifstream probe(modelFile);
-    if (!probe) return false;
-    probe.close();
-
-    Network *loaded = Network::LoadModel(modelFile);
-    if (loaded == nullptr) return false;
-    m_online.reset(loaded);
-    m_online->UseOptimizer(new Adam());
-    m_target->CopyParametersFrom(*m_online);
-    return true;
-  }
-
-private:
-  static constexpr double gamma = 0.95;
-  static constexpr double learningRate = 1e-3;
-  static constexpr int batchSize = 64;
-  static constexpr size_t warmup = 1000;
-  static constexpr double epsilonMin = 0.05;
-  static constexpr double epsilonDecaySteps = 30000;
-  static constexpr long targetSyncSteps = 1000;
-
-  std::unique_ptr<Network> m_online;
-  std::unique_ptr<Network> m_target;
-  ReplayBuffer m_buffer;
-};
+  };
+  cfg.gamma = 0.95;
+  cfg.learningRate = 1e-3;
+  cfg.batchSize = 64;
+  cfg.bufferCapacity = 50000;
+  cfg.warmup = 1000;
+  cfg.epsilonMin = 0.05;
+  cfg.epsilonDecaySteps = 30000;
+  cfg.targetSyncSteps = 1000;
+  return cfg;
+}
 
 
 // ---------------------------------------------------------------- loops
@@ -400,7 +288,7 @@ double Evaluate(DqnAgent &agent, int episodes, double *avgSteps)
 
 int RunHeadless(bool train, long count)
 {
-  DqnAgent agent;
+  DqnAgent agent(GameDqnConfig());
 
   if (train) {
     Environment env(1);
@@ -413,11 +301,11 @@ int RunHeadless(bool train, long count)
         fflush(stdout);
       }
     }
-    agent.Save();
+    agent.Save(modelFile);
     printf("saved %s\n", modelFile);
     count = 1000;
   }
-  else if (!agent.Load()) {
+  else if (!agent.Load(modelFile)) {
     fprintf(stderr, "cannot load %s\n", modelFile);
     return 1;
   }
@@ -463,8 +351,8 @@ int RunGui()
   RenderTexture2D renderTexture = LoadRenderTexture(screenWidth, screenHeight);
 
   Environment env((unsigned int)std::random_device{}());
-  DqnAgent agent;
-  if (agent.Load()) {
+  DqnAgent agent(GameDqnConfig());
+  if (agent.Load(modelFile)) {
     agent.epsilon = 0.05;
     agent.trainSteps = 30000;   // skip the exploration schedule for a trained model
   }
@@ -500,7 +388,7 @@ int RunGui()
     EndDrawing();
   }
 
-  agent.Save();
+  agent.Save(modelFile);
 
   UnloadRenderTexture(renderTexture);
   CloseWindow();

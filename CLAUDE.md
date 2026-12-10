@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-NeuralLite is a small C++ neural-network library built on Eigen, with two example programs: `examples/xor.cpp` (XOR training + save/load) `examples/game.cpp` (reinforcement-learning game using Raylib) and `examples/spiral.cpp` (3-class spiral classifier with live decision-region plot; `--train N` / `--eval`). Everything lives in `namespace Neural`. Unit tests live in `examples/tests.cpp` (`make MAIN=tests && ./run.exe`; exit code = number of failed checks): finite-difference gradient checks for every activation, `Fc_Layer` and a whole `Fit` step, save/load round-trip, seed reproducibility, `Predict`/`CopyParametersFrom`, and XOR convergence. Run them after any change to `neural/`.
+NeuralLite is a small C++ neural-network library built on Eigen, with two example programs: `examples/xor.cpp` (XOR training + save/load) `examples/game.cpp` (reinforcement-learning game using Raylib) and `examples/spiral.cpp` (3-class spiral classifier with live decision-region plot; `--train N` / `--eval`) and `examples/cartpole.cpp` (CartPole balancing with DQN). The RL examples share a header-only Double DQN agent in `examples/rl/dqn.h` (`RL::DqnAgent`, configured by `RL::DqnConfig`). Everything lives in `namespace Neural`. Unit tests live in `examples/tests.cpp` (`make MAIN=tests && ./run.exe`; exit code = number of failed checks): finite-difference gradient checks for every activation, `Fc_Layer` and a whole `Fit` step, save/load round-trip, seed reproducibility, `Predict`/`CopyParametersFrom`, and XOR convergence. Run them after any change to `neural/`.
 
 ## Build
 
@@ -23,8 +23,8 @@ From Claude's Git Bash tool, wrap it: `MSYSTEM=UCRT64 CHERE_INVOKING=1 /c/msys64
 - `bin/` is created automatically; header dependencies are tracked via `-MMD` `.d` files. `bin/main-<MAIN>.stamp` forces a relink when `MAIN` changes.
 - Raylib libs are always linked, even for `xor`.
 - Adding a new library source file requires adding it to `SRCS`.
-- The xor example writes a model file `test`; the game writes `game_model`, spiral writes `spiral_model` (all git-ignored).
-- Game modes: `./run.exe` (GUI, loads `game_model` if present and keeps learning; hold F to fast-forward), `./run.exe --train N` (headless DQN training + 1000-episode greedy evaluation + save), `./run.exe --eval N` (evaluate saved model). Use `--train`/`--eval` to measure changes to the game's learning — training-time success (with epsilon exploration) can hide greedy-policy failures such as turning in place forever.
+- The xor example writes a model file `test`; the game writes `game_model`, spiral writes `spiral_model`, cartpole writes `cartpole_model` (all git-ignored).
+- Game modes: `./run.exe` (GUI, loads `game_model` if present and keeps learning; hold F to fast-forward), `./run.exe --train N` (headless DQN training + 1000-episode greedy evaluation + save), `./run.exe --eval N` (evaluate saved model). Use `--train`/`--eval` to measure changes to the game's learning — training-time success (with epsilon exploration) can hide greedy-policy failures such as turning in place forever. `cartpole --train N` evaluates the greedy policy every 5000 steps and saves the best checkpoint, because DQN on CartPole oscillates after first solving it.
 
 ## Architecture
 
