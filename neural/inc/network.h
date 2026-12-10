@@ -40,6 +40,9 @@ namespace Neural
 
       const std::vector<double>& History() const { return m_error; }
 
+      size_t LayerCount() const { return m_layer.size(); }
+      Layer* GetLayer(size_t i) const { return m_layer.at(i); }
+
       // Copies all trainable parameters from a network with the same architecture
       // (e.g. syncing a DQN target network). Optimizer state is not copied.
       void CopyParametersFrom(const Network& other);

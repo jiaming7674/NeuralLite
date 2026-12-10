@@ -29,6 +29,8 @@ namespace Neural
       static Fc_Layer* LoadLayer(std::ifstream &infile);
       void SetWeights(const Eigen::MatrixXd &weights);
       void SetBias(const Eigen::MatrixXd &bias);
+      const Eigen::MatrixXd& Weights() const { return m_weights; }
+      const Eigen::MatrixXd& Bias() const { return m_bias; }
   };
 }
 

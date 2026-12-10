@@ -21,7 +21,7 @@ NeuralLite/
 ├── neural/
 │   ├── inc/         # Header files
 │   └── src/         # Source files
-├── examples/        # Example programs (xor.cpp, game.cpp)
+├── examples/        # Example programs (xor.cpp, game.cpp) and unit tests (tests.cpp)
 ├── bin/             # Compiled object files
 ├── Makefile         # Build script
 └── README.md
@@ -59,6 +59,7 @@ Pass `MAIN` on the command line:
 
 ```
 make MAIN=xor
+make MAIN=tests   # run the unit tests
 ./run
 ```
 

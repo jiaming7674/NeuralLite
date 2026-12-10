@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-NeuralLite is a small C++ neural-network library built on Eigen, with two example programs: `examples/xor.cpp` (XOR training + save/load) and `examples/game.cpp` (reinforcement-learning game using Raylib). Everything lives in `namespace Neural`. There is no test suite; the examples serve as the smoke tests.
+NeuralLite is a small C++ neural-network library built on Eigen, with two example programs: `examples/xor.cpp` (XOR training + save/load) and `examples/game.cpp` (reinforcement-learning game using Raylib). Everything lives in `namespace Neural`. Unit tests live in `examples/tests.cpp` (`make MAIN=tests && ./run.exe`; exit code = number of failed checks): finite-difference gradient checks for every activation, `Fc_Layer` and a whole `Fit` step, save/load round-trip, seed reproducibility, `Predict`/`CopyParametersFrom`, and XOR convergence. Run them after any change to `neural/`.
 
 ## Build
 
@@ -13,6 +13,7 @@ Windows + MSYS2 UCRT64 is the target environment. Dependencies: `pacman -S mingw
 ```
 make            # builds examples/$(MAIN).cpp (default MAIN=game) -> run.exe
 make MAIN=xor   # switch example; relinks automatically
+make MAIN=tests # unit tests
 make clean
 ```
 
