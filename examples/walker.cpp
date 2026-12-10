@@ -22,11 +22,13 @@ using namespace Neural;
 //   run --train N --resume continue from the saved model (replay buffer starts empty)
 //   run --eval N           headless: evaluate the saved model over N episodes
 //   run --check            physics sanity checks
-// Add --stairs H (metres, e.g. 0.15) to any mode for random flights of stairs with rises
-// up to H; without it the ground is flat. The humanoid always observes the ground ahead.
+// Add --stairs H (metres, e.g. 0.15) and/or --slopes D (degrees, e.g. 12) to any mode for
+// random stairs and ramps; without them the ground is flat. The humanoid always observes
+// the ground ahead.
 
 static int g_legs = 2;
-static double g_stairs = 0.0;   // max stair rise; 0 = flat ground
+static double g_stairs = 0.0;   // max stair rise (m); 0 = no stairs
+static double g_slopes = 0.0;   // max ramp angle (degrees); 0 = no ramps
 
 const char *ModelPrefix() { return g_legs == 1 ? "hopper_model" : "humanoid_model"; }
 
@@ -95,7 +97,7 @@ struct EvalResult { double meanReturn, meanDistance, fallRate; };
 
 EvalResult Evaluate(RL::Td3Agent &agent, int episodes, unsigned seed = 12345)
 {
-  WalkerEnv env(g_legs, seed, g_stairs);
+  WalkerEnv env(g_legs, seed, g_stairs, g_slopes);
   EvalResult res = {0, 0, 0};
   for (int e = 0; e < episodes; e++) {
     env.Reset();
@@ -115,7 +117,7 @@ EvalResult Evaluate(RL::Td3Agent &agent, int episodes, unsigned seed = 12345)
 
 int RunHeadless(bool train, long count, bool resume)
 {
-  WalkerEnv env(g_legs, 1, g_stairs);
+  WalkerEnv env(g_legs, 1, g_stairs, g_slopes);
   RL::Td3Agent agent(WalkerTd3Config(env));
   const char *prefix = ModelPrefix();
 
@@ -279,12 +281,27 @@ int RunChecks()
     }
     check(clearance > -0.01 && std::isfinite(bar.pos.y), "bar penetration into the stairs (m, >= -0.01)", clearance);
 
+    // Ramps: friction 0.9 holds a foot on a 10 degree slope; on 50 degrees it slides.
+    for (double deg : {10.0, 50.0}) {
+      Physics::World ws;
+      double k = std::tan(deg * M_PI / 180);
+      ws.terrain.AddPoint(-10, -10 * k);
+      ws.terrain.AddPoint(10, 10 * k);
+      int foot = ws.AddBody({0, 0.2}, M_PI / 2 + deg * M_PI / 180, 0.2, 0.04, 1.0);
+      for (int i = 0; i < 100; i++) ws.Step(0.004);      // settle
+      double x0 = ws.bodies[foot].pos.x;
+      for (int i = 0; i < 250; i++) ws.Step(0.004);      // 1 s
+      double slid = fabs(ws.bodies[foot].pos.x - x0);
+      if (deg < 20) check(slid < 0.01, "foot creep on a 10 deg ramp in 1 s (m)", slid);
+      else          check(slid > 0.5, "foot slides on a 50 deg ramp in 1 s (m)", slid);
+    }
+
     // Humanoid on stairs: observations include the steps ahead and stay finite.
-    WalkerEnv env(2, 6, 0.17);
+    WalkerEnv env(2, 6, 0.17, 15.0);
     Eigen::RowVectorXd zero = Eigen::RowVectorXd::Zero(env.ActionSize());
     bool finite = true;
     for (int i = 0; i < 100; i++) { env.Step(zero); finite = finite && env.Observe().allFinite(); }
-    check(finite && !env.world.terrain.Flat(), "humanoid on stairs: finite observations", finite);
+    check(finite && !env.world.terrain.Flat(), "humanoid on stairs + ramps: finite observations", finite);
   }
 
   printf("%d physics checks failed\n", failed);
@@ -320,13 +337,12 @@ void DrawWalker(const WalkerEnv &env)
     double h = tr.Height(ToWorld({(float)x + 1, 0}).x);
     float y = ToScreen({0, h}).y;
     DrawRectangle(x, (int)y, 2, screenHeight - (int)y, soil);
-    DrawRectangle(x, (int)y, 2, 3, edge);
   }
   double left = ToWorld({0, 0}).x, right = ToWorld({(float)screenWidth, 0}).x;
-  for (size_t i = 1; i < tr.starts.size(); i++) {   // risers
-    if (tr.starts[i] < left || tr.starts[i] > right) continue;
-    Vector2 a = ToScreen({tr.starts[i], tr.heights[i - 1]}), b = ToScreen({tr.starts[i], tr.heights[i]});
-    DrawLineEx(a, b, 3, edge);
+  for (size_t i = 1; i < tr.points.size(); i++) {   // surface outline (risers, slopes)
+    const Physics::Vec2 &a = tr.points[i - 1], &b = tr.points[i];
+    if (b.x < left || a.x > right) continue;
+    DrawLineEx(ToScreen(a), ToScreen(b), 3, edge);
   }
   for (int m = (int)floor(left); m <= (int)ceil(right); m++) {
     Vector2 p = ToScreen({(double)m, tr.Height(m)});
@@ -359,7 +375,7 @@ int RunGui()
   InitWindow(screenWidth, screenHeight, g_legs == 1 ? "Hopper TD3" : "Humanoid TD3");
   SetTargetFPS(50);   // matches the 0.02 s control step
 
-  WalkerEnv env(g_legs, (unsigned)std::random_device{}(), g_stairs);
+  WalkerEnv env(g_legs, (unsigned)std::random_device{}(), g_stairs, g_slopes);
   RL::Td3Agent agent(WalkerTd3Config(env));
   bool learning = !agent.Load(ModelPrefix());
   EpisodeStats stats;
@@ -460,6 +476,7 @@ int main(int argc, char **argv)
     else if (strcmp(argv[i], "--resume") == 0) resume = true;
     else if (strcmp(argv[i], "--check") == 0) mode = 3;
     else if (strcmp(argv[i], "--stairs") == 0 && i + 1 < argc) g_stairs = atof(argv[++i]);
+    else if (strcmp(argv[i], "--slopes") == 0 && i + 1 < argc) g_slopes = atof(argv[++i]);
     else if (strcmp(argv[i], "--train") == 0 && i + 1 < argc) { mode = 1; count = atol(argv[++i]); }
     else if (strcmp(argv[i], "--eval") == 0 && i + 1 < argc) { mode = 2; count = atol(argv[++i]); }
   }

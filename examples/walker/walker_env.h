@@ -7,10 +7,11 @@
 // Hips, knees, ankles, shoulders and elbows are motorised; the neck is a passive,
 // slightly springy joint. The task is to move in +x as far as possible without falling.
 //
-// The ground is flat by default. With stairHeight > 0 each episode gets random flights
-// of stairs (up and down, rises up to stairHeight). The humanoid also observes the
-// ground height ahead of it, so a policy trained on flat ground can be fine-tuned on
-// stairs without changing the network's input size.
+// The ground is flat by default. With stairHeight > 0 and/or slopeDegrees > 0 each
+// episode gets random flights of stairs (rises up to stairHeight) and ramps (up to
+// slopeDegrees), up and down. The humanoid also observes the ground height ahead of it,
+// so a policy trained on flat ground can be fine-tuned on rough terrain without
+// changing the network's input size.
 
 #include <cmath>
 #include <random>
@@ -67,12 +68,14 @@ public:
   Physics::World world;
   int legs;
   int steps = 0;
-  double stairHeight = 0.0;   // max rise of generated stairs; 0 = flat ground
+  double stairHeight = 0.0;   // max rise of generated stairs; 0 = no stairs
+  double slopeDegrees = 0.0;  // max angle of generated ramps; 0 = no ramps
   std::vector<Side> side;   // per body
   int head = -1;            // humanoid only
 
-  WalkerEnv(int legs, unsigned seed, double stairHeight = 0.0)
-    : legs(legs), stairHeight(stairHeight), m_spec(legs == 1 ? HopperSpec() : HumanoidSpec()), m_rng(seed) { Reset(); }
+  WalkerEnv(int legs, unsigned seed, double stairHeight = 0.0, double slopeDegrees = 0.0)
+    : legs(legs), stairHeight(stairHeight), slopeDegrees(slopeDegrees),
+      m_spec(legs == 1 ? HopperSpec() : HumanoidSpec()), m_rng(seed) { Reset(); }
 
   bool Humanoid() const { return legs == 2; }
   int ActionSize() const { return 3 * legs + (Humanoid() ? 4 : 0); }
@@ -227,28 +230,43 @@ private:
     return world.AddJoint(parent, child, refAngle, m.lower, m.upper, m.maxTorque, m.damping);
   }
 
-  // Flat start area, then alternating flights up and down with random rises and treads.
+  // Flat start area, then a random sequence of stair flights and ramps, each going up
+  // or down, separated by flat landings. Heights never go below 0.
   void GenerateTerrain()
   {
     Physics::Terrain &tr = world.terrain;
     tr.Clear();
-    if (stairHeight <= 0) return;
+    bool stairs = stairHeight > 0, ramps = slopeDegrees > 0;
+    if (!stairs && !ramps) return;
     std::uniform_real_distribution<double> u(0, 1);
-    double x = 1.5 + 1.5 * u(m_rng);   // first flight starts 1.5 - 3 m ahead
+    double x = 1.5 + 1.5 * u(m_rng);   // first feature starts 1.5 - 3 m ahead
     double h = 0;
-    tr.AddStep(-1e3, 0.0);
-    bool up = true;
+    tr.AddPoint(-1e3, 0.0);
+    tr.AddPoint(x, 0.0);
     while (x < 60) {
-      int n = 3 + (int)(u(m_rng) * 5);                         // 3 - 7 steps per flight
-      double rise = stairHeight * (0.5 + 0.5 * u(m_rng));
-      double tread = 0.3 + 0.15 * u(m_rng);
-      for (int i = 0; i < n; i++) {
-        h = up ? h + rise : std::max(0.0, h - rise);
-        tr.AddStep(x, h);
-        x += tread;
+      bool up = h <= 0 || u(m_rng) < 0.5;
+      bool useStairs = stairs && (!ramps || u(m_rng) < 0.5);
+      if (useStairs) {
+        int n = 3 + (int)(u(m_rng) * 5);                         // 3 - 7 steps per flight
+        double rise = stairHeight * (0.5 + 0.5 * u(m_rng));
+        double tread = 0.3 + 0.15 * u(m_rng);
+        for (int i = 0; i < n; i++) {
+          h = up ? h + rise : std::max(0.0, h - rise);
+          tr.AddStep(x, h);
+          x += tread;
+        }
+        tr.AddPoint(x, h);
+      }
+      else {
+        double angle = slopeDegrees * (0.4 + 0.6 * u(m_rng)) * M_PI / 180;
+        double length = 2.0 + 3.0 * u(m_rng);                   // horizontal run, 2 - 5 m
+        double dh = up ? length * std::tan(angle) : -std::min(length * std::tan(angle), h);
+        x += std::fabs(dh) / std::tan(angle);
+        h += dh;
+        tr.AddPoint(x, h);
       }
       x += 1.0 + 2.0 * u(m_rng);                               // landing
-      up = h <= 0 ? true : u(m_rng) < 0.5;
+      tr.AddPoint(x, h);
     }
   }
 

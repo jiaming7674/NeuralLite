@@ -69,38 +69,46 @@ namespace Physics
     double lowerImpulse = 0, upperImpulse = 0;
   };
 
-  // Piecewise-flat ground: step i is at height heights[i] for x in [starts[i], starts[i+1]);
-  // the first step extends to -infinity and the last to +infinity. Adjacent steps are
-  // joined by vertical risers, so the surface is a polyline of treads and risers.
-  // An empty terrain is flat ground at y = 0.
+  // Ground surface: a polyline of points with non-decreasing x. Equal x for two
+  // consecutive points makes a vertical riser (stairs); different heights make a
+  // slope. The surface extends flat beyond the first and last point. An empty
+  // terrain is flat ground at y = 0.
   class Terrain
   {
   public:
-    std::vector<double> starts, heights;
+    std::vector<Vec2> points;
 
-    void Clear() { starts.clear(); heights.clear(); }
-    bool Flat() const { return heights.empty(); }
+    void Clear() { points.clear(); }
+    bool Flat() const { return points.empty(); }
 
-    // Appends a step starting at x (x must increase).
+    // Next point of the surface: a straight (possibly sloped) segment from the last one.
+    void AddPoint(double x, double y) { points.push_back({x, y}); }
+
+    // A stair step starting at x: a vertical riser to `height`, then flat until the next point.
     void AddStep(double x, double height)
     {
-      starts.push_back(x);
-      heights.push_back(height);
+      if (!points.empty()) points.push_back({x, points.back().y});
+      points.push_back({x, height});
     }
 
     double Height(double x) const
     {
-      if (heights.empty()) return 0.0;
-      size_t i = std::upper_bound(starts.begin(), starts.end(), x) - starts.begin();
-      return heights[i == 0 ? 0 : i - 1];
+      if (points.empty()) return 0.0;
+      if (x < points.front().x) return points.front().y;
+      if (x >= points.back().x) return points.back().y;
+      // Last point with px <= x (the top of a riser at exactly x), and the next one.
+      size_t k = std::upper_bound(points.begin(), points.end(), x,
+                                  [](double v, const Vec2 &q) { return v < q.x; }) - points.begin() - 1;
+      const Vec2 &a = points[k], &b = points[k + 1];
+      return a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x);
     }
 
-    // Closest point of the surface to p, searching features within `range` in x.
+    // Closest point of the surface to p, searching segments within `range` in x.
     // Returns the signed distance (negative when p is below the surface); `normal`
     // points from the surface towards the outside (the side p should be on).
     double Closest(const Vec2 &p, double range, Vec2 *point, Vec2 *normal) const
     {
-      if (heights.empty()) {
+      if (points.empty()) {
         *point = {p.x, 0.0};
         *normal = {0, 1};
         return p.y;
@@ -114,16 +122,15 @@ namespace Physics
         double dist2 = Dot(d, d);
         if (dist2 < best) { best = dist2; bestQ = q; }
       };
-      // Tread of each step in range, and the riser at each step start.
-      size_t first = std::upper_bound(starts.begin(), starts.end(), p.x - range) - starts.begin();
-      if (first > 0) first--;
-      for (size_t i = first; i < heights.size(); i++) {
-        double x0 = i == 0 ? p.x - range - 1 : starts[i];
-        double x1 = i + 1 < starts.size() ? starts[i + 1] : p.x + range + 1;
-        if (x0 > p.x + range) break;
-        consider({std::max(x0, p.x - range - 1), heights[i]}, {std::min(x1, p.x + range + 1), heights[i]});
-        if (i > 0) consider({starts[i], heights[i - 1]}, {starts[i], heights[i]});
-      }
+      double lo = p.x - range, hi = p.x + range;
+      // Flat extensions beyond the ends.
+      if (lo < points.front().x) consider({std::min(lo, points.front().x) - 1, points.front().y}, points.front());
+      if (hi > points.back().x) consider(points.back(), {std::max(hi, points.back().x) + 1, points.back().y});
+      size_t k = std::lower_bound(points.begin(), points.end(), lo,
+                                  [](const Vec2 &q, double v) { return q.x < v; }) - points.begin();
+      if (k > 0) k--;
+      for (; k + 1 < points.size() && points[k].x <= hi; k++) consider(points[k], points[k + 1]);
+
       double dist = std::sqrt(best);
       bool below = p.y < Height(p.x);
       Vec2 d = below ? bestQ - p : p - bestQ;
@@ -132,12 +139,16 @@ namespace Physics
       return below ? -dist : dist;
     }
 
-    // Convex corners (top edge of each riser) with x in [x0, x1].
+    // Convex corners (riser tops, crests of slopes) with x in [x0, x1].
     template <class F> void ForEachCorner(double x0, double x1, F f) const
     {
-      size_t i = std::lower_bound(starts.begin(), starts.end(), x0) - starts.begin();
-      for (i = std::max<size_t>(i, 1); i < starts.size() && starts[i] <= x1; i++) {
-        f(Vec2(starts[i], std::max(heights[i - 1], heights[i])));
+      size_t k = std::lower_bound(points.begin(), points.end(), x0,
+                                  [](const Vec2 &q, double v) { return q.x < v; }) - points.begin();
+      for (; k < points.size() && points[k].x <= x1; k++) {
+        // The surface continues flat beyond both ends.
+        Vec2 in = k > 0 ? points[k] - points[k - 1] : Vec2(1, 0);
+        Vec2 out = k + 1 < points.size() ? points[k + 1] - points[k] : Vec2(1, 0);
+        if (Cross(in, out) < -1e-12) f(points[k]);   // the surface turns clockwise: a convex edge
       }
     }
   };
