@@ -21,7 +21,7 @@ NeuralLite/
 ├── neural/
 │   ├── inc/         # Header files
 │   └── src/         # Source files
-├── examples/        # Example programs (xor.cpp, game.cpp, spiral.cpp, cartpole.cpp, pendulum.cpp; shared DQN/TD3 agents in rl/) and unit tests (tests.cpp)
+├── examples/        # Example programs (xor.cpp, game.cpp, spiral.cpp, cartpole.cpp, pendulum.cpp, walker.cpp; shared DQN/TD3 agents in rl/, 2D physics in walker/) and unit tests (tests.cpp)
 ├── bin/             # Compiled object files
 ├── Makefile         # Build script
 └── README.md
@@ -63,6 +63,7 @@ make MAIN=tests   # run the unit tests
 make MAIN=spiral  # spiral classification demo (./run.exe --train 300 for headless)
 make MAIN=cartpole  # CartPole DQN (./run.exe --train 100000, then ./run.exe for the GUI)
 make MAIN=pendulum  # Pendulum swing-up TD3 (./run.exe --train 30000, then ./run.exe)
+make MAIN=walker    # 2D humanoid walking with TD3 (./run.exe --train 500000; --hopper for one leg; --stairs 0.15)
 ./run
 ```
 

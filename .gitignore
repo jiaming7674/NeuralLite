@@ -14,3 +14,6 @@ m.sh
 /spiral_model
 /cartpole_model
 /pendulum_model_*
+/humanoid_model_*
+/hopper_model_*
+/walker_model_*

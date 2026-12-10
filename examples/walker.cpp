@@ -1,0 +1,469 @@
+#include <raylib.h>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <string>
+#include "network.h"
+#include "core.h"
+#include "rl/td3.h"
+#include "walker/walker_env.h"
+
+using namespace Neural;
+
+// 2D legged locomotion with TD3: a humanoid (head, torso, two arms, two legs) or a
+// one-legged hopper.
+// Usage (add --hopper to any mode for the one-legged version):
+//   run                    GUI: plays the saved model if present, otherwise learns live
+//                          (hold F to fast-forward learning, R to reset the episode)
+//   run --train N          headless: train N steps, keep the best greedy checkpoint
+//   run --train N --resume continue from the saved model (replay buffer starts empty)
+//   run --eval N           headless: evaluate the saved model over N episodes
+//   run --check            physics sanity checks
+// Add --stairs H (metres, e.g. 0.15) to any mode for random flights of stairs with rises
+// up to H; without it the ground is flat. The humanoid always observes the ground ahead.
+
+static int g_legs = 2;
+static double g_stairs = 0.0;   // max stair rise; 0 = flat ground
+
+const char *ModelPrefix() { return g_legs == 1 ? "hopper_model" : "humanoid_model"; }
+
+RL::Td3Config WalkerTd3Config(const WalkerEnv &env)
+{
+  RL::Td3Config cfg;
+  cfg.stateSize = env.ObservationSize();
+  cfg.actionSize = env.ActionSize();
+  cfg.hidden = 128;
+  cfg.gamma = 0.99;
+  cfg.actorLearningRate = 3e-4;
+  cfg.criticLearningRate = 3e-4;
+  cfg.batchSize = 128;
+  cfg.bufferCapacity = 500000;
+  cfg.warmup = 10000;
+  cfg.explorationNoise = 0.1;
+  return cfg;
+}
+
+
+// ---------------------------------------------------------------- training
+
+struct EpisodeStats
+{
+  std::deque<double> returns, distances;
+  double current = 0;
+  long episodes = 0;
+
+  void Add(double r) { current += r; }
+
+  void End(double distance)
+  {
+    returns.push_back(current);
+    distances.push_back(distance);
+    if (returns.size() > 20) { returns.pop_front(); distances.pop_front(); }
+    current = 0;
+    episodes++;
+  }
+
+  static double Mean(const std::deque<double> &d)
+  {
+    if (d.empty()) return 0;
+    double s = 0;
+    for (double v : d) s += v;
+    return s / d.size();
+  }
+};
+
+void TrainStep(WalkerEnv &env, RL::Td3Agent &agent, EpisodeStats &stats)
+{
+  Eigen::RowVectorXd state = env.Observe();
+  Eigen::RowVectorXd action = agent.Act(state, true);
+  WalkerEnv::StepResult r = env.Step(action);
+
+  agent.Remember({state, action, r.reward, env.Observe(), r.terminal});
+  agent.Train();
+
+  stats.Add(r.reward);
+  if (r.terminal || r.truncated) {
+    stats.End(env.TorsoX());
+    env.Reset();
+  }
+}
+
+struct EvalResult { double meanReturn, meanDistance, fallRate; };
+
+EvalResult Evaluate(RL::Td3Agent &agent, int episodes, unsigned seed = 12345)
+{
+  WalkerEnv env(g_legs, seed, g_stairs);
+  EvalResult res = {0, 0, 0};
+  for (int e = 0; e < episodes; e++) {
+    env.Reset();
+    while (true) {
+      WalkerEnv::StepResult r = env.Step(agent.Act(env.Observe(), false));
+      res.meanReturn += r.reward;
+      if (r.terminal) res.fallRate += 1;
+      if (r.terminal || r.truncated) break;
+    }
+    res.meanDistance += env.TorsoX();
+  }
+  res.meanReturn /= episodes;
+  res.meanDistance /= episodes;
+  res.fallRate = 100.0 * res.fallRate / episodes;
+  return res;
+}
+
+int RunHeadless(bool train, long count, bool resume)
+{
+  WalkerEnv env(g_legs, 1, g_stairs);
+  RL::Td3Agent agent(WalkerTd3Config(env));
+  const char *prefix = ModelPrefix();
+
+  if (train) {
+    if (resume && !agent.Load(prefix)) {
+      fprintf(stderr, "cannot load %s_actor to resume\n", prefix);
+      return 1;
+    }
+    EpisodeStats stats;
+    double best = -1e9;
+    auto start = std::chrono::steady_clock::now();
+    for (long t = 1; t <= count; t++) {
+      TrainStep(env, agent, stats);
+      if (t % 10000 == 0) {
+        EvalResult ev = Evaluate(agent, 5, (unsigned)t);
+        // Rank checkpoints by distance, but a policy that falls is worth less.
+        double score = ev.meanDistance - 0.1 * ev.fallRate;
+        if (score > best) {
+          best = score;
+          agent.Save(prefix);
+        }
+        double mins = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / 60;
+        printf("step %7ld | %5.1f min | episodes %5ld | last-20 return %7.1f dist %6.2f m"
+               " | greedy dist %6.2f m falls %3.0f%% | best %6.2f\n",
+               t, mins, stats.episodes, EpisodeStats::Mean(stats.returns), EpisodeStats::Mean(stats.distances),
+               ev.meanDistance, ev.fallRate, best);
+        fflush(stdout);
+      }
+    }
+    printf("saved best checkpoint to %s_*\n", prefix);
+    count = 20;
+  }
+
+  if (!agent.Load(prefix)) {
+    fprintf(stderr, "cannot load %s_actor\n", prefix);
+    return 1;
+  }
+  EvalResult ev = Evaluate(agent, (int)count);
+  printf("greedy evaluation over %ld episodes (%.0f s each): mean distance %.2f m, falls %.0f%%, mean return %.1f\n",
+         count, WalkerEnv::maxSteps * WalkerEnv::controlDt, ev.meanDistance, ev.fallRate, ev.meanReturn);
+  return 0;
+}
+
+
+// ---------------------------------------------------------------- physics checks
+
+int RunChecks()
+{
+  int failed = 0;
+  auto check = [&](bool ok, const char *what, double value) {
+    printf("  %-4s %-50s %g\n", ok ? "ok" : "FAIL", what, value);
+    failed += !ok;
+  };
+
+  // 1. A capsule dropped flat comes to rest on the ground.
+  {
+    Physics::World w;
+    int b = w.AddBody({0, 1.0}, M_PI / 2, 0.5, 0.05, 2.0);
+    for (int i = 0; i < 1000; i++) w.Step(0.004);
+    const Physics::Body &body = w.bodies[b];
+    printf("[drop test]\n");
+    check(fabs(body.pos.y - 0.05) < 0.005, "resting height error (m)", fabs(body.pos.y - 0.05));
+    check(fabs(body.vel.y) < 0.01 && fabs(body.vel.x) < 0.01, "resting speed (m/s)", fabs(body.vel.y) + fabs(body.vel.x));
+  }
+
+  // 2. With zero torques the figure collapses, joints stay together and within limits.
+  for (int legs = 1; legs <= 2; legs++) {
+    WalkerEnv env(legs, 3);
+    Eigen::RowVectorXd zero = Eigen::RowVectorXd::Zero(env.ActionSize());
+    double maxGap = 0, maxLimit = 0;
+    bool fell = false, finite = true;
+    auto start = std::chrono::steady_clock::now();
+    for (int s = 0; s < 300 && !fell; s++) {
+      fell = env.Step(zero).terminal;
+      for (size_t j = 0; j < env.world.joints.size(); j++) {
+        const Physics::Joint &jt = env.world.joints[j];
+        Physics::Vec2 gap = env.world.bodies[jt.a].WorldPoint(jt.localA) - env.world.bodies[jt.b].WorldPoint(jt.localB);
+        maxGap = std::max(maxGap, sqrt(Physics::Dot(gap, gap)));
+        double q = env.world.JointAngle((int)j);
+        maxLimit = std::max(maxLimit, std::max(jt.lower - q, q - jt.upper));
+      }
+      finite = finite && env.Observe().allFinite();
+    }
+    double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / std::max(1, env.steps);
+    printf("[passive %s]\n", legs == 1 ? "hopper" : "humanoid");
+    check(fell, "falls without control (steps)", env.steps);
+    check(maxGap < 0.01, "max joint separation (m)", maxGap);
+    check(maxLimit < 0.08, "max joint-limit violation (rad), crash impacts", maxLimit);
+    check(finite, "observations finite", finite);
+    printf("       physics time per control step: %.1f us\n", us);
+  }
+
+  // 3. Holding the initial pose with a simple PD controller keeps the walker up for a while,
+  //    i.e. the motors are strong enough to carry the body.
+  {
+    WalkerEnv env(2, 4);
+    std::vector<double> target;
+    for (size_t j = 0; j < env.world.joints.size(); j++) target.push_back(env.world.JointAngle((int)j));
+    Eigen::RowVectorXd a(env.ActionSize());
+    int s = 0;
+    for (; s < 100; s++) {
+      for (int j = 0; j < a.size(); j++) {
+        a(j) = std::clamp(3.0 * (target[j] - env.world.JointAngle(j)) - 0.3 * env.world.JointSpeed(j), -1.0, 1.0);
+      }
+      if (env.Step(a).terminal) break;
+    }
+    printf("[PD stand]\n");
+    check(s >= 50, "steps standing with a PD controller", s);
+  }
+
+  // 4. The mouse spring can lift the humanoid by its head and hold it there.
+  {
+    WalkerEnv env(2, 5);
+    Physics::World &w = env.world;
+    w.dragBody = env.head;
+    w.dragLocal = {0, 0};
+    Physics::Vec2 target = w.bodies[env.head].pos + Physics::Vec2(0.3, 0.5);
+    w.dragTarget = target;
+    Eigen::RowVectorXd zero = Eigen::RowVectorXd::Zero(env.ActionSize());
+    for (int s = 0; s < 150; s++) env.Step(zero);
+    Physics::Vec2 d = w.bodies[env.head].pos - target;
+    double err = std::sqrt(Physics::Dot(d, d));
+    printf("[mouse spring]\n");
+    check(err < 0.1 && env.Observe().allFinite(), "head distance from drag target (m)", err);
+  }
+
+  // 5. Stairs: a capsule rests on a tread, a sliding foot is stopped by a riser, and a
+  //    capsule laid across a step edge rests on the corner instead of sinking through.
+  {
+    printf("[stairs]\n");
+    Physics::Terrain stairs;
+    stairs.AddStep(-1e3, 0.0);
+    stairs.AddStep(1.0, 0.2);
+    stairs.AddStep(1.3, 0.4);
+
+    Physics::World w1;
+    w1.terrain = stairs;
+    int b = w1.AddBody({1.15, 0.6}, M_PI / 2, 0.2, 0.04, 1.0);
+    for (int i = 0; i < 500; i++) w1.Step(0.004);
+    check(fabs(w1.bodies[b].pos.y - 0.24) < 0.01, "resting height on a 0.2 m tread error (m)", fabs(w1.bodies[b].pos.y - 0.24));
+
+    Physics::World w2;
+    w2.terrain = stairs;
+    int f = w2.AddBody({0.5, 0.04}, M_PI / 2, 0.2, 0.04, 1.0);
+    w2.bodies[f].vel = {3.0, 0.0};
+    for (int i = 0; i < 250; i++) w2.Step(0.004);
+    double front = std::max(w2.bodies[f].Top().x, w2.bodies[f].Bottom().x) + 0.04;
+    check(front < 1.0 + 0.01, "foot front edge stopped at the riser x=1.0 (m)", front);
+
+    Physics::World w3;
+    w3.terrain = stairs;
+    int l = w3.AddBody({1.3, 0.5}, M_PI / 2, 0.8, 0.04, 2.0);   // long bar centred over the 0.4 m edge
+    w3.bodies[l].angle = M_PI / 2 + 0.3;                         // tilted: one end hangs over the lower step
+    for (int i = 0; i < 500; i++) w3.Step(0.004);
+    Physics::Vec2 q, n;
+    const Physics::Body &bar = w3.bodies[l];
+    double clearance = 1e9;
+    for (int k = 0; k <= 20; k++) {
+      Physics::Vec2 pt = bar.Top() + (bar.Bottom() - bar.Top()) * (k / 20.0);
+      clearance = std::min(clearance, w3.terrain.Closest(pt, 0.5, &q, &n) - bar.radius);
+    }
+    check(clearance > -0.01 && std::isfinite(bar.pos.y), "bar penetration into the stairs (m, >= -0.01)", clearance);
+
+    // Humanoid on stairs: observations include the steps ahead and stay finite.
+    WalkerEnv env(2, 6, 0.17);
+    Eigen::RowVectorXd zero = Eigen::RowVectorXd::Zero(env.ActionSize());
+    bool finite = true;
+    for (int i = 0; i < 100; i++) { env.Step(zero); finite = finite && env.Observe().allFinite(); }
+    check(finite && !env.world.terrain.Flat(), "humanoid on stairs: finite observations", finite);
+  }
+
+  printf("%d physics checks failed\n", failed);
+  return failed;
+}
+
+
+// ---------------------------------------------------------------- GUI
+
+const int screenWidth = 1000;
+const int screenHeight = 500;
+const float pixelsPerMeter = 200.0f;
+const float groundY = 420.0f;   // screen y of world height g_camY
+
+static float g_camX = 0, g_camY = 0;   // world point shown at (screen centre, groundY)
+
+Vector2 ToScreen(const Physics::Vec2 &p)
+{
+  return Vector2{screenWidth / 2.0f + (float)(p.x - g_camX) * pixelsPerMeter, groundY - (float)(p.y - g_camY) * pixelsPerMeter};
+}
+
+Physics::Vec2 ToWorld(Vector2 m)
+{
+  return Physics::Vec2(g_camX + (m.x - screenWidth / 2.0f) / pixelsPerMeter, g_camY + (groundY - m.y) / pixelsPerMeter);
+}
+
+void DrawWalker(const WalkerEnv &env)
+{
+  // Ground: one filled column per screen-pixel strip, then a tick every metre.
+  const Physics::Terrain &tr = env.world.terrain;
+  const Color soil = {200, 190, 170, 255}, edge = {150, 135, 110, 255};
+  for (int x = 0; x < screenWidth; x += 2) {
+    double h = tr.Height(ToWorld({(float)x + 1, 0}).x);
+    float y = ToScreen({0, h}).y;
+    DrawRectangle(x, (int)y, 2, screenHeight - (int)y, soil);
+    DrawRectangle(x, (int)y, 2, 3, edge);
+  }
+  double left = ToWorld({0, 0}).x, right = ToWorld({(float)screenWidth, 0}).x;
+  for (size_t i = 1; i < tr.starts.size(); i++) {   // risers
+    if (tr.starts[i] < left || tr.starts[i] > right) continue;
+    Vector2 a = ToScreen({tr.starts[i], tr.heights[i - 1]}), b = ToScreen({tr.starts[i], tr.heights[i]});
+    DrawLineEx(a, b, 3, edge);
+  }
+  for (int m = (int)floor(left); m <= (int)ceil(right); m++) {
+    Vector2 p = ToScreen({(double)m, tr.Height(m)});
+    DrawLineEx(p, {p.x, p.y + 12}, 2, DARKGRAY);
+    DrawText(TextFormat("%d m", m), (int)p.x + 4, (int)p.y + 14, 16, DARKGRAY);
+  }
+
+  // Far limbs first (greyed), then head and torso, then near limbs on top.
+  const Physics::World &w = env.world;
+  const WalkerEnv::Side order[3] = {WalkerEnv::FAR, WalkerEnv::CENTER, WalkerEnv::NEAR};
+  for (WalkerEnv::Side pass : order) {
+    for (size_t i = 0; i < w.bodies.size(); i++) {
+      if (env.side[i] != pass) continue;
+      const Physics::Body &b = w.bodies[i];
+      Color c = (int)i == env.head        ? Color{240, 200, 160, 255}
+              : pass == WalkerEnv::CENTER ? Color{60, 90, 160, 255}
+              : pass == WalkerEnv::FAR    ? Color{120, 120, 130, 255}
+                                          : Color{220, 120, 50, 255};
+      float r = (float)b.radius * pixelsPerMeter;
+      Vector2 a = ToScreen(b.Top()), z = ToScreen(b.Bottom());
+      DrawLineEx(a, z, 2 * r, c);
+      DrawCircleV(a, r, c);
+      DrawCircleV(z, r, c);
+    }
+  }
+}
+
+int RunGui()
+{
+  InitWindow(screenWidth, screenHeight, g_legs == 1 ? "Hopper TD3" : "Humanoid TD3");
+  SetTargetFPS(50);   // matches the 0.02 s control step
+
+  WalkerEnv env(g_legs, (unsigned)std::random_device{}(), g_stairs);
+  RL::Td3Agent agent(WalkerTd3Config(env));
+  bool learning = !agent.Load(ModelPrefix());
+  EpisodeStats stats;
+  g_camX = g_camY = 0;
+
+  // Mouse interaction: left-drag grabs a body part with a spring (drag, pull, push);
+  // right-drag flicks it: release applies an impulse along the drag.
+  int flickBody = -1;
+  Physics::Vec2 flickLocal, flickStart;
+  int fallenFrames = 0;
+
+  while (!WindowShouldClose()) {
+    if (IsKeyPressed(KEY_R)) env.Reset();
+
+    Physics::World &w = env.world;
+    Physics::Vec2 mouse = ToWorld(GetMousePosition());
+    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+      w.dragBody = w.Pick(mouse, 0.15, &w.dragLocal);
+    }
+    if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) w.dragBody = -1;
+    if (w.dragBody >= 0) w.dragTarget = mouse;
+
+    if (IsMouseButtonPressed(MOUSE_BUTTON_RIGHT)) {
+      flickBody = w.Pick(mouse, 0.15, &flickLocal);
+      flickStart = mouse;
+    }
+    if (IsMouseButtonReleased(MOUSE_BUTTON_RIGHT) && flickBody >= 0 && flickBody < (int)w.bodies.size()) {
+      Physics::Vec2 impulse = (mouse - flickStart) * 40.0;   // N s per metre of drag
+      double mag = std::sqrt(Physics::Dot(impulse, impulse));
+      if (mag > 60) impulse = impulse * (60 / mag);
+      w.ApplyImpulse(flickBody, w.bodies[flickBody].WorldPoint(flickLocal), impulse);
+      flickBody = -1;
+    }
+
+    if (learning) {
+      int stepsThisFrame = IsKeyDown(KEY_F) ? 100 : 1;
+      for (int i = 0; i < stepsThisFrame; i++) TrainStep(env, agent, stats);
+    }
+    else {
+      WalkerEnv::StepResult r = env.Step(agent.Act(env.Observe(), false));
+      stats.Add(r.reward);
+      // After a fall, wait a second (and never while the figure is held) so the
+      // fall is visible and a held figure can be put back on its feet.
+      fallenFrames = env.Fallen() ? fallenFrames + 1 : 0;
+      bool held = env.world.dragBody >= 0;
+      if ((fallenFrames > 50 && !held) || r.truncated) {
+        stats.End(env.TorsoX());
+        env.Reset();
+        fallenFrames = 0;
+      }
+    }
+    // Camera follows the torso along x and the ground height below it.
+    g_camX += ((float)env.TorsoX() - g_camX) * 0.1f;
+    g_camY += ((float)env.world.terrain.Height(env.TorsoX()) - g_camY) * 0.05f;
+    if (env.steps == 0) g_camX = g_camY = 0;
+
+    BeginDrawing();
+      ClearBackground(Color{235, 242, 250, 255});
+      DrawWalker(env);
+      {
+        const Physics::World &cw = env.world;
+        if (cw.dragBody >= 0) {
+          Vector2 grab = ToScreen(cw.bodies[cw.dragBody].WorldPoint(cw.dragLocal));
+          DrawLineEx(grab, GetMousePosition(), 3, GOLD);
+          DrawCircleV(grab, 5, GOLD);
+        }
+        if (flickBody >= 0 && flickBody < (int)cw.bodies.size()) {
+          Vector2 from = ToScreen(cw.bodies[flickBody].WorldPoint(flickLocal));
+          Vector2 drag = {GetMousePosition().x - ToScreen(flickStart).x, GetMousePosition().y - ToScreen(flickStart).y};
+          DrawLineEx(from, {from.x + drag.x, from.y + drag.y}, 4, RED);
+          DrawCircleV({from.x + drag.x, from.y + drag.y}, 7, RED);
+        }
+      }
+      DrawText(TextFormat("%s | episodes %ld | last-20 distance %.2f m",
+                          learning ? "Learning" : "Greedy policy", stats.episodes, EpisodeStats::Mean(stats.distances)),
+               10, 10, 20, BLACK);
+      DrawText(TextFormat("t = %.1f s   distance %.2f m   speed %.2f m/s", env.steps * WalkerEnv::controlDt,
+                          env.TorsoX(), env.Torso().vel.x), 10, 40, 20, DARKGRAY);
+      DrawText(learning ? "Hold F to fast-forward, R to restart the episode" : "R to restart the episode",
+               10, 70, 18, DARKGRAY);
+      DrawText("Left-drag: grab and pull a body part   Right-drag: flick it (release to hit)", 10, 95, 18, DARKGRAY);
+    EndDrawing();
+  }
+
+  if (learning) agent.Save(ModelPrefix());
+  CloseWindow();
+  return 0;
+}
+
+
+int main(int argc, char **argv)
+{
+  bool resume = false;
+  int mode = 0;   // 0 GUI, 1 train, 2 eval, 3 check
+  long count = 0;
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--hopper") == 0) g_legs = 1;
+    else if (strcmp(argv[i], "--resume") == 0) resume = true;
+    else if (strcmp(argv[i], "--check") == 0) mode = 3;
+    else if (strcmp(argv[i], "--stairs") == 0 && i + 1 < argc) g_stairs = atof(argv[++i]);
+    else if (strcmp(argv[i], "--train") == 0 && i + 1 < argc) { mode = 1; count = atol(argv[++i]); }
+    else if (strcmp(argv[i], "--eval") == 0 && i + 1 < argc) { mode = 2; count = atol(argv[++i]); }
+  }
+  if (mode == 3) return RunChecks();
+  if (mode == 1 || mode == 2) return RunHeadless(mode == 1, count, resume);
+  return RunGui();
+}
