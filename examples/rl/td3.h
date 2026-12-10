@@ -49,6 +49,9 @@ namespace RL
   {
   public:
     long trainSteps = 0;
+    // Uniform-random actions until the buffer holds `warmup` transitions. Turn off when
+    // fine-tuning a trained actor: its own (noisy) actions are far more useful data.
+    bool randomWarmup = true;
 
     explicit Td3Agent(const Td3Config &config)
       : m_cfg(config), m_buffer(config.bufferCapacity)
@@ -68,7 +71,7 @@ namespace RL
     // Deterministic policy, or with Gaussian exploration noise (uniform random during warm-up).
     Eigen::RowVectorXd Act(const Eigen::RowVectorXd &state, bool explore)
     {
-      if (explore && m_buffer.Size() < m_cfg.warmup) {
+      if (explore && randomWarmup && m_buffer.Size() < m_cfg.warmup) {
         return Eigen::RowVectorXd(Neural::Core::RandomMatrix(1, m_cfg.actionSize, -1, 1));
       }
       Eigen::RowVectorXd a = m_actor->PredictBatch(state).row(0);

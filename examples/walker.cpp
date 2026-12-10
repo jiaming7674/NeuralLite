@@ -136,6 +136,7 @@ int RunHeadless(bool train, long count, bool resume)
       fprintf(stderr, "cannot load %s_actor to resume\n", prefix);
       return 1;
     }
+    if (resume) agent.randomWarmup = false;
     EpisodeStats stats;
     double best = -1e9;
     auto start = std::chrono::steady_clock::now();
