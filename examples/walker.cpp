@@ -36,6 +36,8 @@ static double g_stairs = 0.0;   // max stair rise (m); 0 = no stairs
 static double g_slopes = 0.0;   // max ramp angle (degrees); 0 = no ramps
 static double g_gait = 0.0;     // --gait W: human-like gait reward weight per step; 0 = off
 static double g_ramp = 0.0;     // --ramp [L]: difficulty grows over L metres; 0 = uniform
+static int g_hidden = 192;      // --hidden N: TD3 hidden layer width
+static double g_noise = 0.1;    // --noise S: TD3 exploration noise std
 
 static long g_seed = -1;        // --seed N: fixed RNG seed and model files named <model>_sN
 
@@ -52,14 +54,14 @@ RL::Td3Config WalkerTd3Config(const WalkerEnv &env)
   RL::Td3Config cfg;
   cfg.stateSize = env.ObservationSize();
   cfg.actionSize = env.ActionSize();
-  cfg.hidden = 128;
+  cfg.hidden = g_hidden;
   cfg.gamma = 0.99;
   cfg.actorLearningRate = 3e-4;
   cfg.criticLearningRate = 3e-4;
   cfg.batchSize = 128;
   cfg.bufferCapacity = 500000;
   cfg.warmup = 10000;
-  cfg.explorationNoise = 0.1;
+  cfg.explorationNoise = g_noise;
   return cfg;
 }
 
@@ -97,8 +99,13 @@ void TrainStep(WalkerEnv &env, RL::Td3Agent &agent, EpisodeStats &stats)
   Eigen::RowVectorXd state = env.Observe();
   Eigen::RowVectorXd action = agent.Act(state, true);
   WalkerEnv::StepResult r = env.Step(action);
+  Eigen::RowVectorXd nextState = env.Observe();
 
-  agent.Remember({state, action, r.reward, env.Observe(), r.terminal});
+  agent.Remember({state, action, r.reward, nextState, r.terminal});
+  if (env.Humanoid()) {
+    agent.Remember({env.MirrorObservation(state), env.MirrorAction(action), r.reward,
+                    env.MirrorObservation(nextState), r.terminal});
+  }
   agent.Train();
 
   stats.Add(r.reward);
@@ -111,33 +118,80 @@ void TrainStep(WalkerEnv &env, RL::Td3Agent &agent, EpisodeStats &stats)
 // armAmplitude / legAmplitude: std of the near shoulder / far hip angle over an episode
 // (rad), averaged; armMatch / legMatch: mean WalkerEnv::ArmMatch() / LegMatch() over all
 // steps (1 = arms swing opposite to the legs / the legs alternate).
-struct EvalResult { double meanReturn, meanDistance, fallRate, armAmplitude, armMatch, legAmplitude, legMatch; };
+struct EvalResult
+{
+  double meanReturn, meanDistance, fallRate, armAmplitude, armMatch, legAmplitude, legMatch;
+  double meanCycles, leftStride, rightStride;
+  double nearStancePct, farStancePct, doubleSupportPct, flightPct;
+  double armMin, armMax, armMean, armHipCorr, armAntiCorr;
+  double meanTorsoH, meanElbow;
+};
+
+double PearsonCorr(double sx, double sy, double sxx, double syy, double sxy, long n)
+{
+  if (n <= 1) return 0.0;
+  double vx = sxx - sx * sx / n;
+  double vy = syy - sy * sy / n;
+  if (vx <= 1e-12 || vy <= 1e-12) return 0.0;
+  return (sxy - sx * sy / n) / std::sqrt(vx * vy);
+}
 
 EvalResult Evaluate(RL::Td3Agent &agent, int episodes, unsigned seed = 12345)
 {
   WalkerEnv env(g_legs, seed, g_stairs, g_slopes, g_ramp);
   env.gaitWeight = g_gait;
-  EvalResult res = {0, 0, 0, 0, 0, 0, 0};
+  EvalResult res = {};
+  res.armMin = 1e9;
+  res.armMax = -1e9;
   long totalSteps = 0;
+  long nearStance = 0, farStance = 0, doubleSupport = 0, flight = 0;
+  double leftStrideSum = 0, rightStrideSum = 0;
+  long leftStrideCnt = 0, rightStrideCnt = 0;
+  double s0Sum = 0, s1Sum = 0, h0Sum = 0, h1Sum = 0;
+  double s0Sq = 0, s1Sq = 0, h0Sq = 0, h1Sq = 0;
+  double s0h0 = 0, s1h1 = 0, s0s1 = 0;
+  double torsoHSum = 0, elbowSum = 0;
   for (int e = 0; e < episodes; e++) {
     env.Reset();
     double sum = 0, sumSq = 0, hsum = 0, hsumSq = 0;
-    int n = 0;
+    int n = 0, cp = 0, cycles = 0;
     while (true) {
       WalkerEnv::StepResult r = env.Step(agent.Act(env.Observe(), false));
       res.meanReturn += r.reward;
       if (env.Humanoid()) {
-        double q = env.ShoulderAngle(0);
-        double h = env.HipAngle(1);
-        sum += q; sumSq += q * q; hsum += h; hsumSq += h * h; n++;
+        double s0 = env.ShoulderAngle(0), s1 = env.ShoulderAngle(1);
+        double h0 = env.HipAngle(0), h1 = env.HipAngle(1);
+        sum += s0; sumSq += s0 * s0; hsum += h1; hsumSq += h1 * h1; n++;
         res.armMatch += env.ArmMatch();
         res.legMatch += env.LegMatch();
+
+        res.armMin = std::min(res.armMin, std::min(s0, s1));
+        res.armMax = std::max(res.armMax, std::max(s0, s1));
+        s0Sum += s0; s1Sum += s1; h0Sum += h0; h1Sum += h1;
+        s0Sq += s0 * s0; s1Sq += s1 * s1; h0Sq += h0 * h0; h1Sq += h1 * h1;
+        s0h0 += s0 * h0; s1h1 += s1 * h1; s0s1 += s0 * s1;
+        torsoHSum += env.TorsoClearance();
+        elbowSum += 0.5 * (env.ElbowAngle(0) + env.ElbowAngle(1));
+
+        bool c0 = env.FootOnGround(0), c1 = env.FootOnGround(1);
+        double x0 = env.FootX(0), x1 = env.FootX(1);
+        if (c0 && !c1) nearStance++;
+        else if (c1 && !c0) farStance++;
+        else if (c0 && c1) doubleSupport++;
+        else flight++;
+
+        if (cp == 0 && c0 && !c1 && x1 > x0 + 0.05) cp = 1;
+        else if (cp == 1 && c1 && x1 > x0 + 0.05) { rightStrideSum += (x1 - x0); rightStrideCnt++; cp = 2; }
+        else if (cp == 2 && c1 && !c0 && x0 > x1 + 0.05) cp = 3;
+        else if (cp == 3 && c0 && x0 > x1 + 0.05) { leftStrideSum += (x0 - x1); leftStrideCnt++; cycles++; cp = 0; }
+
         totalSteps++;
       }
       if (r.terminal) res.fallRate += 1;
       if (r.terminal || r.truncated) break;
     }
     res.meanDistance += env.TorsoX();
+    res.meanCycles += cycles;
     if (n > 0) {
       res.armAmplitude += std::sqrt(std::max(0.0, sumSq / n - (sum / n) * (sum / n)));
       res.legAmplitude += std::sqrt(std::max(0.0, hsumSq / n - (hsum / n) * (hsum / n)));
@@ -148,8 +202,26 @@ EvalResult Evaluate(RL::Td3Agent &agent, int episodes, unsigned seed = 12345)
   res.fallRate = 100.0 * res.fallRate / episodes;
   res.armAmplitude /= episodes;
   res.legAmplitude /= episodes;
+  res.meanCycles /= episodes;
   res.armMatch = totalSteps ? res.armMatch / totalSteps : 1.0;
   res.legMatch = totalSteps ? res.legMatch / totalSteps : 1.0;
+  if (totalSteps > 0) {
+    res.nearStancePct = 100.0 * nearStance / totalSteps;
+    res.farStancePct = 100.0 * farStance / totalSteps;
+    res.doubleSupportPct = 100.0 * doubleSupport / totalSteps;
+    res.flightPct = 100.0 * flight / totalSteps;
+    res.leftStride = leftStrideCnt ? leftStrideSum / leftStrideCnt : 0.0;
+    res.rightStride = rightStrideCnt ? rightStrideSum / rightStrideCnt : 0.0;
+    res.armMean = 0.5 * (s0Sum + s1Sum) / totalSteps;
+    res.armHipCorr = 0.5 * (PearsonCorr(s0Sum, h0Sum, s0Sq, h0Sq, s0h0, totalSteps) +
+                            PearsonCorr(s1Sum, h1Sum, s1Sq, h1Sq, s1h1, totalSteps));
+    res.armAntiCorr = PearsonCorr(s0Sum, s1Sum, s0Sq, s1Sq, s0s1, totalSteps);
+    res.meanTorsoH = torsoHSum / totalSteps;
+    res.meanElbow = elbowSum / totalSteps;
+  }
+  else {
+    res.armMin = res.armMax = 0.0;
+  }
   return res;
 }
 
@@ -173,18 +245,23 @@ int RunHeadless(bool train, long count, bool resume)
       TrainStep(env, agent, stats);
       if (t % 10000 == 0) {
         EvalResult ev = Evaluate(agent, 5, (unsigned)t);
-        // Rank checkpoints by distance, but a policy that falls is worth less.
-        double score = ev.meanDistance - 0.1 * ev.fallRate;
-        if (g_gait > 0) score += 10.0 * (ev.armMatch + ev.legMatch);   // with --gait, prefer the human-like gait
+        // With --gait, rank checkpoints by gait-shaped walking return and zero falls.
+        double score;
+        if (g_gait > 0) {
+          score = ev.meanReturn / 100.0 - 0.5 * ev.fallRate;
+        }
+        else {
+          score = ev.meanDistance - 0.1 * ev.fallRate;
+        }
         if (score > best) {
           best = score;
           agent.Save(prefix);
         }
         double mins = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / 60;
         printf("step %7ld | %5.1f min | episodes %5ld | last-20 return %7.1f dist %6.2f m"
-               " | greedy dist %6.2f m falls %3.0f%% | arm %.2f rad %.2f leg %.2f rad %.2f | best %6.2f\n",
+               " | greedy dist %6.2f m falls %3.0f%% | arm %.2f rad %.2f leg %.2f rad %.2f cyc %4.1f | best %6.2f\n",
                t, mins, stats.episodes, EpisodeStats::Mean(stats.returns), EpisodeStats::Mean(stats.distances),
-               ev.meanDistance, ev.fallRate, ev.armAmplitude, ev.armMatch, ev.legAmplitude, ev.legMatch, best);
+               ev.meanDistance, ev.fallRate, ev.armAmplitude, ev.armMatch, ev.legAmplitude, ev.legMatch, ev.meanCycles, best);
         fflush(stdout);
       }
     }
@@ -199,8 +276,22 @@ int RunHeadless(bool train, long count, bool resume)
   EvalResult ev = Evaluate(agent, (int)count);
   printf("greedy evaluation over %ld episodes (%.0f s each): mean distance %.2f m, falls %.0f%%, mean return %.1f\n",
          count, WalkerEnv::maxSteps * WalkerEnv::controlDt, ev.meanDistance, ev.fallRate, ev.meanReturn);
-  if (g_legs == 2) printf("gait: arm swing %.3f rad (std of shoulder angle), arm match %.2f | far-leg swing %.3f rad, leg alternation %.2f\n",
-                          ev.armAmplitude, ev.armMatch, ev.legAmplitude, ev.legMatch);
+  if (g_legs == 2) {
+    printf("gait: arm swing %.3f rad (std of shoulder angle), arm match %.2f | far-leg swing %.3f rad, leg alternation %.2f\n",
+           ev.armAmplitude, ev.armMatch, ev.legAmplitude, ev.legMatch);
+    double strideRatio = ev.rightStride > 1e-6 ? ev.leftStride / ev.rightStride : 0.0;
+    printf("[gait audit]\n");
+    printf("  cycles/ep: %.1f | stride L/R: %.2f / %.2f m (ratio %.2f)\n",
+           ev.meanCycles, ev.leftStride, ev.rightStride, strideRatio);
+    printf("  contact: near %.0f%% | far %.0f%% | double %.0f%% | flight %.0f%%\n",
+           ev.nearStancePct, ev.farStancePct, ev.doubleSupportPct, ev.flightPct);
+    printf("  arms: range [%.2f, %.2f] rad (mean %.2f) | arm-hip corr %.2f | arm-arm corr %.2f\n",
+           ev.armMin, ev.armMax, ev.armMean, ev.armHipCorr, ev.armAntiCorr);
+    printf("  posture: torsoH %.2f m | elbow %.2f rad\n", ev.meanTorsoH, ev.meanElbow);
+    if (ev.armMax < 0.05) printf("  WARN: arms pinned behind back (armMax < 0.05)\n");
+    if (ev.meanCycles < 3.0) printf("  WARN: few full gait cycles (meanCycles < 3.0)\n");
+    if (ev.armHipCorr > -0.3) printf("  WARN: weak anti-phase arm swing (arm-hip corr > -0.3)\n");
+  }
   return 0;
 }
 
@@ -366,6 +457,28 @@ int RunChecks()
     check(leadIn == 0, "flat lead-in: largest riser in the first 5 m (m)", leadIn);
     check(early < 0.4 * 0.15, "first 10 m of the ramp: largest riser (m, < 0.06)", early);
     check(late > 0.6 * 0.15, "after the ramp: largest riser (m, > 0.09)", late);
+  }
+
+  // 7. Symmetry mirror helpers are involutions and negate the gait clock when enabled.
+  {
+    printf("[symmetry]\n");
+    for (double gw : {0.0, 1.5}) {
+      WalkerEnv env(2, 7);
+      env.gaitWeight = gw;
+      Eigen::RowVectorXd a(env.ActionSize());
+      for (int i = 0; i < a.size(); i++) a(i) = 0.1 * (i + 1) - 0.5;
+      env.Step(a);
+      Eigen::RowVectorXd s = env.Observe();
+      Eigen::RowVectorXd sm = env.MirrorObservation(s);
+      double obsRoundTrip = (env.MirrorObservation(sm) - s).norm();
+      double actRoundTrip = (env.MirrorAction(env.MirrorAction(a)) - a).norm();
+      check(obsRoundTrip < 1e-12, gw > 0 ? "mirror observation round-trip (gait)" : "mirror observation round-trip (base)", obsRoundTrip);
+      check(actRoundTrip < 1e-12, gw > 0 ? "mirror action round-trip (gait)" : "mirror action round-trip (base)", actRoundTrip);
+      if (gw > 0) {
+        double clockSum = (sm.tail(2) + s.tail(2)).norm();
+        check(clockSum < 1e-12, "mirror negates gait clock (sin, cos)", clockSum);
+      }
+    }
   }
 
   printf("%d physics checks failed\n", failed);
@@ -550,6 +663,8 @@ int main(int argc, char **argv)
       else g_ramp = 30.0;
     }
     else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) g_seed = atol(argv[++i]);
+    else if (strcmp(argv[i], "--hidden") == 0 && i + 1 < argc) g_hidden = atoi(argv[++i]);
+    else if (strcmp(argv[i], "--noise") == 0 && i + 1 < argc) g_noise = atof(argv[++i]);
     else if (strcmp(argv[i], "--gait") == 0 && i + 1 < argc) g_gait = atof(argv[++i]);
     else if (strcmp(argv[i], "--train") == 0 && i + 1 < argc) { mode = 1; count = atol(argv[++i]); }
     else if (strcmp(argv[i], "--eval") == 0 && i + 1 < argc) { mode = 2; count = atol(argv[++i]); }

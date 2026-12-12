@@ -74,15 +74,22 @@ public:
   // angles grow linearly until they reach their maximum rampLength metres later, so each
   // map is a small curriculum: harder ground is only met by a policy that gets that far.
   double rampLength = 0.0;
-  // > 0: reward a human-like gait (humanoid only), up to gaitWeight per step, split
-  // evenly between
-  //   legs: the hips swing in anti-phase (hip0 ~ -hip1), i.e. the legs alternate, and
-  //   arms: each arm swings opposite to the leg on its own side (shoulder ~ -armSwingGain * hip).
+  // > 0: reward a human-like gait (humanoid only), up to gaitWeight per step. A gait clock
+  // (period gaitPeriod, phase observed as sin/cos) drives a reference: hip l follows
+  // gaitHipAmplitude * sin(phase + l*pi), i.e. the legs alternate, and each shoulder swings
+  // opposite to its own-side leg (shoulder ~ -armSwingGain * hip reference). The reward is
+  // split evenly between legs and arms tracking it (LegMatch() / ArmMatch()).
   // Without it the policy is free to hop on one leg with the other trailing and the arms
-  // pinned back as counterweights; arm swing does little for balance in 2D and costs effort.
+  // pinned back as counterweights. Matching only relations (hip0 ~ -hip1, shoulder ~ -hip)
+  // is not enough: standing with every joint at 0 satisfies them, so the policy shuffles
+  // with no swing at all; a reference with a fixed amplitude and rhythm rules that out.
+  // Changes the observation size (adds the clock), so gait models need --gait to load.
   double gaitWeight = 0.0;
   static constexpr double armSwingGain = 1.0;
-  static constexpr double gaitScale = 0.5;   // squared error (rad^2) at which a match is exp(-1)
+  static constexpr double gaitPeriod = 0.85;         // s per stride (both legs)
+  static constexpr double gaitHipAmplitude = 0.35;   // rad
+  static constexpr double gaitScale = 0.25;          // mean squared error (rad^2) at which a match is exp(-1)
+  static constexpr double targetSpeed = 1.3;         // m/s target walking speed when --gait > 0
   static constexpr double rampStart = 5.0;
   std::vector<Side> side;   // per body
   int head = -1;            // humanoid only
@@ -94,7 +101,13 @@ public:
 
   bool Humanoid() const { return legs == 2; }
   int ActionSize() const { return 3 * legs + (Humanoid() ? 4 : 0); }
-  int ObservationSize() const { return 5 + 2 * ActionSize() + legs + (Humanoid() ? terrainSamples : 0); }
+  bool GaitClock() const { return Humanoid() && gaitWeight > 0; }
+  int ObservationSize() const
+  {
+    return 5 + 2 * ActionSize() + legs + (Humanoid() ? terrainSamples : 0) + (GaitClock() ? 2 : 0);
+  }
+  double GaitPhase() const { return m_phaseOffset + 2 * M_PI * steps * controlDt / gaitPeriod; }
+  double HipReference(int l) const { return gaitHipAmplitude * std::sin(GaitPhase() + l * M_PI); }
 
   void Reset()
   {
@@ -108,9 +121,11 @@ public:
     // Build the figure in a slightly perturbed standing pose; legs spread for the humanoid.
     double torsoAngle = noise(m_rng);
     m_torso = AddBody(torsoAngle, s.torso, CENTER);
+    double initSign = Humanoid() ? (m_flipStart ? -1.0 : 1.0) : 1.0;
+    if (Humanoid()) m_flipStart = !m_flipStart;
     for (int l = 0; l < legs; l++) {
       Side sd = l == 0 ? NEAR : FAR;
-      double hip = (legs == 2 ? (l == 0 ? 0.15 : -0.15) : 0.0) + noise(m_rng);
+      double hip = (legs == 2 ? (l == 0 ? initSign * 0.15 : -initSign * 0.15) : 0.0) + noise(m_rng);
       double knee = -0.05 + noise(m_rng);
       double thighAngle = torsoAngle + hip;
       double shinAngle = thighAngle + knee;
@@ -130,7 +145,7 @@ public:
       Physics::Vec2 shoulderOnTorso = {0, s.torso.length / 2 - 0.04};
       for (int l = 0; l < 2; l++) {
         Side sd = l == 0 ? NEAR : FAR;
-        double shoulder = (l == 0 ? -0.1 : 0.1) + noise(m_rng);   // opposite to the legs
+        double shoulder = (l == 0 ? -initSign * 0.1 : initSign * 0.1) + noise(m_rng);   // opposite to the legs
         double elbow = 0.2 + noise(m_rng);
         int upper = AddBody(torsoAngle + shoulder, s.upperArm, sd);
         int fore = AddBody(torsoAngle + shoulder + elbow, s.forearm, sd);
@@ -144,6 +159,7 @@ public:
       head = AddBody(torsoAngle + M_PI, s.head, CENTER);
       int neck = world.AddJoint(m_torso, head, M_PI, -0.2, 0.2, 0.0, 3.0);
       world.joints[neck].localA = {0, s.torso.length / 2};
+      m_phaseOffset = (initSign > 0 ? 0.0 : M_PI) + std::uniform_real_distribution<double>(-0.2, 0.2)(m_rng);
     }
     PlaceChain();
     GenerateTerrain();
@@ -156,6 +172,7 @@ public:
     for (Physics::Body &b : world.bodies) b.pos.y -= lowest;
 
     m_lastX = TorsoX();
+    m_prevAction = Eigen::RowVectorXd::Zero(ActionSize());
     steps = 0;
   }
 
@@ -187,6 +204,10 @@ public:
         s(k++) = (world.terrain.Height(t.pos.x + dx) - base) / 0.3;
       }
     }
+    if (GaitClock()) {
+      s(k++) = std::sin(GaitPhase());
+      s(k++) = std::cos(GaitPhase());
+    }
     return s;
   }
 
@@ -213,36 +234,105 @@ public:
 
     StepResult r;
     r.terminal = Fallen();
-    r.reward = speed + 1.0 - 1e-3 * action.squaredNorm();   // forward speed + alive bonus - effort
-    if (gaitWeight > 0) r.reward += gaitWeight * 0.5 * (LegMatch() + ArmMatch());
+    if (Humanoid()) {
+      double uprightPenalty = 0.15 * Torso().angle * Torso().angle;
+      double smoothPenalty = 0.01 * (action - m_prevAction).squaredNorm();
+      if (gaitWeight > 0) {
+        double speedErr = speed - targetSpeed;
+        double forwardReward = 2.0 * std::exp(-1.5 * speedErr * speedErr) + (speed < 0 ? speed : 0.0);
+        double flightPenalty = (!FootOnGround(0) && !FootOnGround(1)) ? 0.35 : 0.0;
+        double bouncePenalty = 0.10 * Torso().vel.y * Torso().vel.y;
+        double crouch = std::max(0.0, 1.10 - TorsoClearance());
+        double crouchPenalty = 20.0 * crouch * crouch;
+        double elbowErr = 0.0;
+        for (int l = 0; l < 2; l++) {
+          double de = ElbowAngle(l) - 0.75;
+          elbowErr += de * de / 2.0;
+        }
+        double elbowPenalty = 1.5 * elbowErr;
+        double speedGate = std::clamp(speed / 0.6, 0.0, 1.0);
+        r.reward = forwardReward + 1.0 - 1e-3 * action.squaredNorm() - uprightPenalty - smoothPenalty -
+                   flightPenalty - bouncePenalty - crouchPenalty - elbowPenalty +
+                   gaitWeight * speedGate * (0.5 * LegMatch() + 0.5 * ArmMatch());
+      }
+      else {
+        double forwardReward = std::min(speed, 2.0);
+        r.reward = forwardReward + 1.0 - 1e-3 * action.squaredNorm() - uprightPenalty - smoothPenalty;
+      }
+    }
+    else {
+      r.reward = speed + 1.0 - 1e-3 * action.squaredNorm();   // forward speed + alive bonus - effort
+    }
+    m_prevAction = action;
     if (r.terminal) r.reward -= 1.0;                          // no alive bonus for the fatal step
     r.truncated = !r.terminal && steps >= maxSteps;
     return r;
   }
 
-  // Shoulder angle of arm l (0 near, 1 far); positive = arm forward. Humanoid only.
-  double ShoulderAngle(int l) const { return world.JointAngle(m_joints[6 + 2 * l]); }
-  double HipAngle(int l) const { return world.JointAngle(m_joints[3 * l]); }
+  Eigen::RowVectorXd MirrorAction(const Eigen::RowVectorXd &a) const
+  {
+    if (!Humanoid()) return a;
+    Eigen::RowVectorXd m = a;
+    m.segment(0, 3).swap(m.segment(3, 3));
+    m.segment(6, 2).swap(m.segment(8, 2));
+    return m;
+  }
 
-  // 1 when both arms swing exactly opposite to their own-side legs, falling towards 0
-  // as they deviate (exp of the mean squared error over gaitScale). 1 for the hopper.
+  Eigen::RowVectorXd MirrorObservation(const Eigen::RowVectorXd &s) const
+  {
+    if (!Humanoid()) return s;
+    Eigen::RowVectorXd m = s;
+    m.segment(5, 6).swap(m.segment(11, 6));
+    m.segment(17, 4).swap(m.segment(21, 4));
+    std::swap(m(25), m(26));
+    if (GaitClock()) {
+      m(m.size() - 2) = -m(m.size() - 2);
+      m(m.size() - 1) = -m(m.size() - 1);
+    }
+    return m;
+  }
+
+  // Shoulder / elbow / hip angles for arm/leg l (0 near, 1 far). Humanoid only.
+  double ShoulderAngle(int l) const { return world.JointAngle(m_joints[6 + 2 * l]); }
+  double ElbowAngle(int l) const { return world.JointAngle(m_joints[7 + 2 * l]); }
+  double HipAngle(int l) const { return world.JointAngle(m_joints[3 * l]); }
+  bool FootOnGround(int l) const { return world.OnGround(m_feet[l]); }
+  double FootX(int l) const { return world.bodies[m_feet[l]].pos.x; }
+
+  double ContactMatch() const
+  {
+    if (!Humanoid()) return 1.0;
+    bool c0 = world.OnGround(m_feet[0]), c1 = world.OnGround(m_feet[1]);
+    double s = std::sin(GaitPhase());
+    if (s > 0.15) return (c0 && !c1) ? 1.0 : (c0 && c1 ? 0.2 : 0.0);
+    if (s < -0.15) return (c1 && !c0) ? 1.0 : (c0 && c1 ? 0.2 : 0.0);
+    return (c0 || c1) ? 1.0 : 0.0;
+  }
+
+  // 1 when both arms swing opposite to their own-side actual hip, falling towards 0 as
+  // they deviate. 1 for the hopper.
   double ArmMatch() const
+  {
+    if (!Humanoid()) return 1.0;
+    double shoulderErr = 0;
+    for (int l = 0; l < 2; l++) {
+      double ds = ShoulderAngle(l) + 0.6 * (HipAngle(l) - HipAngle(1 - l));
+      shoulderErr += ds * ds / 2;
+    }
+    return std::exp(-shoulderErr / gaitScale);
+  }
+
+  // 1 when foot contacts and hips follow the gait clock's alternating reference. 1 for the hopper.
+  double LegMatch() const
   {
     if (!Humanoid()) return 1.0;
     double err = 0;
     for (int l = 0; l < 2; l++) {
-      double d = ShoulderAngle(l) + armSwingGain * HipAngle(l);
+      double d = HipAngle(l) - HipReference(l);
       err += d * d / 2;
     }
-    return std::exp(-err / gaitScale);
-  }
-
-  // 1 when the hips are in exact anti-phase (the legs alternate). 1 for the hopper.
-  double LegMatch() const
-  {
-    if (!Humanoid()) return 1.0;
-    double d = HipAngle(0) + HipAngle(1);
-    return std::exp(-d * d / gaitScale);
+    double hipMatch = std::exp(-err / gaitScale);
+    return 0.6 * ContactMatch() + 0.4 * hipMatch;
   }
 
   bool Fallen() const
@@ -259,6 +349,9 @@ private:
   std::vector<int> m_joints;   // motorised joints, in action order
   std::vector<int> m_feet;
   double m_lastX = 0;
+  double m_phaseOffset = 0.0;
+  bool m_flipStart = false;
+  Eigen::RowVectorXd m_prevAction;
 
   int AddBody(double angle, const Segment &seg, Side sd)
   {
