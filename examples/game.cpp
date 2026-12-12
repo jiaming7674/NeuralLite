@@ -29,7 +29,7 @@ const float playerRotationSpeed = 2.0f;
 const float wallThickness = 10.0f;
 const float maxDistance = 1000.0f;   // ~ screen diagonal, used to normalise distance
 const int maxEpisodeSteps = 1000;
-const char *modelFile = "game_model";
+const char *modelFile = "models/game_model";
 
 #define MOVE_LEFT     0x01
 #define MOVE_RIGHT    0x02

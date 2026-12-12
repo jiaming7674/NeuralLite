@@ -54,10 +54,10 @@ int main(int argc, char *argv[])
 
   cout << "Test loss : " << net->Evaluate(x_test, (MatrixXd(4, 1) << 0, 1, 0, 1).finished()) << endl;
 
-  net->SaveModel("test");
+  net->SaveModel("models/test");
 
   cout << "Load Model ..." << endl;
-  auto lnet = Network::LoadModel("test");
+  auto lnet = Network::LoadModel("models/test");
 
   y_predict = lnet->Predict(x_test);
   for (auto y : y_predict) {

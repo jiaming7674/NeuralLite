@@ -2,6 +2,7 @@
 // Exit code is the number of failed checks (0 = all passed).
 #include <cstdio>
 #include <cmath>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include "network.h"
@@ -262,6 +263,16 @@ static void TestSaveLoad()
     CHECK(loaded->PredictBatch(x) == before, "predictions differ after reload");
   }
   remove(path);
+
+  const char* nestedPath = "tests_nested_tmp/sub/model.bin";
+  net->SaveModel(nestedPath);
+  Network* nestedLoaded = Network::LoadModel(nestedPath);
+  CHECK(nestedLoaded != nullptr, "nested LoadModel returned null");
+  if (nestedLoaded) {
+    CHECK(nestedLoaded->PredictBatch(x) == before, "nested predictions differ after reload");
+  }
+  delete nestedLoaded;
+  std::filesystem::remove_all("tests_nested_tmp");
   delete loaded;
   delete net;
 }

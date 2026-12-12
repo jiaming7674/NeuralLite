@@ -18,7 +18,7 @@ using namespace Neural;
 //   run --train N        headless: train N steps, keep the best greedy checkpoint, save pendulum_model_*
 //   run --eval  N        headless: evaluate pendulum_model greedily over N episodes
 
-const char *modelPrefix = "pendulum_model";
+const char *modelPrefix = "models/pendulum_model";
 const int episodeSteps = 200;
 const int stateSize = 3;    // cos(theta), sin(theta), thetaDot / maxSpeed
 const int actionSize = 1;   // torque, scaled from [-1, 1] to [-maxTorque, maxTorque]

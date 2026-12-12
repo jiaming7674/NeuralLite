@@ -18,7 +18,7 @@ using namespace Neural;
 //   run --train N        headless: train N steps, keep the best greedy checkpoint, save cartpole_model
 //   run --eval  N        headless: evaluate cartpole_model greedily over N episodes
 
-const char *modelFile = "cartpole_model";
+const char *modelFile = "models/cartpole_model";
 const int maxEpisodeSteps = 500;
 const int stateSize = 4;
 const int actionCount = 2;   // push left, push right

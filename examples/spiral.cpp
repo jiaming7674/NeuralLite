@@ -21,7 +21,7 @@ const int kPointsPerClass = 300;
 const double kNoise = 0.2;
 const int kBatchSize = 32;
 const double kLearningRate = 0.005;
-const char* kModelFile = "spiral_model";
+const char* kModelFile = "models/spiral_model";
 
 const int screenSize = 600;
 const int gridCells = 120;                 // decision-region resolution per axis

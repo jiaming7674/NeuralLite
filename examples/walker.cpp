@@ -40,13 +40,24 @@ static int g_hidden = 192;      // --hidden N: TD3 hidden layer width
 static double g_noise = 0.1;    // --noise S: TD3 exploration noise std
 
 static long g_seed = -1;        // --seed N: fixed RNG seed and model files named <model>_sN
+static std::string g_model;     // --model P: custom model path prefix (default: models/<name>)
 
 const char *ModelPrefix()
 {
   static std::string name;
-  name = std::string(g_legs == 1 ? "hopper_model" : "humanoid_model") +
+  if (!g_model.empty()) return g_model.c_str();
+  name = std::string("models/") + (g_legs == 1 ? "hopper_model" : "humanoid_model") +
          (g_seed >= 0 ? "_s" + std::to_string(g_seed) : "");
   return name.c_str();
+}
+
+bool LoadWalkerModel(RL::Td3Agent &agent, const char *prefix)
+{
+  if (agent.Load(prefix)) return true;
+  if (g_model.empty() && g_legs == 2 && g_seed < 0 && g_gait > 0) {
+    return agent.Load("models/pretrained/humanoid_model");
+  }
+  return false;
 }
 
 RL::Td3Config WalkerTd3Config(const WalkerEnv &env)
@@ -233,7 +244,7 @@ int RunHeadless(bool train, long count, bool resume)
   const char *prefix = ModelPrefix();
 
   if (train) {
-    if (resume && !agent.Load(prefix)) {
+    if (resume && !LoadWalkerModel(agent, prefix)) {
       fprintf(stderr, "cannot load %s_actor to resume\n", prefix);
       return 1;
     }
@@ -269,7 +280,7 @@ int RunHeadless(bool train, long count, bool resume)
     count = 20;
   }
 
-  if (!agent.Load(prefix)) {
+  if (!LoadWalkerModel(agent, prefix)) {
     fprintf(stderr, "cannot load %s_actor\n", prefix);
     return 1;
   }
@@ -555,7 +566,7 @@ int RunGui()
   WalkerEnv env(g_legs, (unsigned)std::random_device{}(), g_stairs, g_slopes, g_ramp);
   env.gaitWeight = g_gait;
   RL::Td3Agent agent(WalkerTd3Config(env));
-  bool learning = !agent.Load(ModelPrefix());
+  bool learning = !LoadWalkerModel(agent, ModelPrefix());
   EpisodeStats stats;
   g_camX = g_camY = 0;
 
@@ -663,6 +674,7 @@ int main(int argc, char **argv)
       else g_ramp = 30.0;
     }
     else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) g_seed = atol(argv[++i]);
+    else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) g_model = argv[++i];
     else if (strcmp(argv[i], "--hidden") == 0 && i + 1 < argc) g_hidden = atoi(argv[++i]);
     else if (strcmp(argv[i], "--noise") == 0 && i + 1 < argc) g_noise = atof(argv[++i]);
     else if (strcmp(argv[i], "--gait") == 0 && i + 1 < argc) g_gait = atof(argv[++i]);

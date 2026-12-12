@@ -2,6 +2,7 @@
 #include <fstream>
 #include <chrono>
 #include <algorithm>
+#include <filesystem>
 #include <stdexcept>
 #include "network.h"
 #include "core.h"
@@ -212,6 +213,8 @@ void Network::CopyParametersFrom(const Network& other)
  */
 void Network::SaveModel(string name)
 {
+  std::filesystem::path p(name);
+  if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path());
   ofstream ofs(name.c_str(), ios::out | ios::binary | ios::trunc);
 
   int layer_size = m_layer.size();

@@ -8,7 +8,10 @@ test-in
 test-out
 m.sh
 
-# model files written by the examples
+# model files written by the examples (keep models/pretrained tracked)
+/models/*
+!/models/pretrained/
+!/models/pretrained/**
 /test
 /game_model
 /spiral_model
