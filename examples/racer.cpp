@@ -1,0 +1,801 @@
+#include <raylib.h>
+#include <rlgl.h>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <random>
+#include <string>
+#include <vector>
+#include "racer/vehicle.h"
+#include "racer/input.h"
+#include "racer/track.h"
+#include "racer/collision.h"
+#include "racer/world.h"
+#include "racer/bot.h"
+#include "racer/render3d.h"
+#include "racer/effects.h"
+#include "racer/camera.h"
+#include "racer/sensors.h"
+#include "racer/hud.h"
+
+using namespace Racer;
+
+// 3D rear-wheel-drive racing car (phases 1-3: physics, track, 3D scene, cameras, monitor panels).
+// Usage:
+//   run                  drive on the standard circuit against scripted bots
+//   run --track N        random circuit N instead (same N, same track)
+//   run --bots N         number of scripted opponents (default 3)
+//   run --spectate       no player car: watch the bots (god view)
+//   run --check          physics, track and collision sanity checks (exit code = failures)
+// Keys are listed on screen (H hides the help).
+
+// ===================================================================== checks
+
+namespace
+{
+  // Simple speed controller used by the scripted manoeuvres.
+  Controls Cruise(const Vehicle &car, double targetSpeed, double steer)
+  {
+    double err = targetSpeed - car.ForwardSpeed();
+    Controls c;
+    c.steer = steer;
+    c.throttle = Clamp(err * 0.5, 0, 1);
+    c.brake = Clamp(-err * 0.3, 0, 1);
+    return c;
+  }
+
+  double Kmh(double ms) { return ms * 3.6; }
+
+}
+
+int RunChecks()
+{
+  int failed = 0;
+  auto check = [&](bool ok, const char *what, double value) {
+    printf("  %-4s %-58s %g\n", ok ? "ok" : "FAIL", what, value);
+    failed += !ok;
+  };
+  const double dt = kPhysicsDt;
+
+  // 1. At rest with no input nothing moves.
+  {
+    printf("[rest]\n");
+    Vehicle car;
+    for (int i = 0; i < 2400; i++) car.Step(dt, Controls());
+    check(car.Speed() < 1e-9 && std::fabs(car.YawRate()) < 1e-9, "speed after 10 s at rest (m/s)", car.Speed());
+    double sum = 0;
+    for (int i = 0; i < 4; i++) sum += car.GetWheel(i).load;
+    check(std::fabs(sum - car.spec.mass * kGravity) < 1e-6, "sum of wheel loads - weight (N)", sum - car.spec.mass * kGravity);
+    double front = car.GetWheel(FL).load + car.GetWheel(FR).load;
+    check(std::fabs(front / sum - car.spec.FrontWeightShare()) < 1e-9, "static front weight share", front / sum);
+  }
+
+  // 2. Full-throttle acceleration: 0-100 km/h, gear changes, top speed.
+  {
+    printf("[acceleration, no traction control]\n");
+    Vehicle car;
+    double t100 = -1, maxRearSlip = 0, topSpeed = 0;
+    int maxGear = 1;
+    Controls full{0, 1, 0};
+    for (int i = 0; i < 240 * 90; i++) {
+      car.Step(dt, full);
+      if (t100 < 0 && car.ForwardSpeed() >= 100 / 3.6) t100 = car.Time();
+      if (car.Time() < 2) maxRearSlip = std::max(maxRearSlip, car.GetWheel(RL).tire.slipRatio);
+      maxGear = std::max(maxGear, car.Gear());
+      topSpeed = std::max(topSpeed, car.ForwardSpeed());
+    }
+    check(t100 > 4.0 && t100 < 9.0, "0-100 km/h (s)", t100);
+    check(maxRearSlip > 0.15, "rear wheelspin when launching, max slip ratio", maxRearSlip);
+    check(maxGear >= 5, "highest gear reached", maxGear);
+    check(Kmh(topSpeed) > 200 && Kmh(topSpeed) < 300, "top speed (km/h)", Kmh(topSpeed));
+    check(std::fabs(car.Position().y) < 1e-6 && std::fabs(car.Yaw()) < 1e-9, "straight line: lateral drift (m)", car.Position().y);
+
+    Vehicle tcs;
+    tcs.tcsAssist = true;
+    double t100tcs = -1, slipTcs = 0;
+    for (int i = 0; i < 240 * 15 && t100tcs < 0; i++) {
+      tcs.Step(dt, full);
+      if (tcs.ForwardSpeed() >= 100 / 3.6) t100tcs = tcs.Time();
+      if (tcs.Time() > 0.5 && tcs.Time() < 2) slipTcs = std::max(slipTcs, tcs.GetWheel(RL).tire.slipRatio);
+    }
+    check(slipTcs < maxRearSlip, "traction control: max rear slip ratio (0.5-2 s)", slipTcs);
+    check(t100tcs > 0, "traction control: 0-100 km/h (s)", t100tcs);
+  }
+
+  // 3. Braking from 100 km/h, with and without ABS.
+  for (int abs = 0; abs <= 1; abs++) {
+    printf("[braking 100-0, %s]\n", abs ? "ABS" : "no ABS");
+    Vehicle car;
+    car.absAssist = abs;
+    car.allowReverse = false;
+    car.SetVelocity(Vec2(100 / 3.6, 0), 0);
+    double x0 = car.Position().x, peakFront = 0, minOmega = 1e9;
+    double staticFront = car.spec.mass * kGravity * car.spec.FrontWeightShare();
+    for (int i = 0; i < 240 * 10 && car.ForwardSpeed() > 0.05; i++) {
+      car.Step(dt, Controls{0, 0, 1});
+      peakFront = std::max(peakFront, car.GetWheel(FL).load + car.GetWheel(FR).load);
+      if (car.ForwardSpeed() > 10) minOmega = std::min(minOmega, std::fabs(car.GetWheel(RL).omega));
+    }
+    double dist = car.Position().x - x0;
+    if (abs) check(dist > 30 && dist < 45, "stopping distance (m)", dist);
+    else check(dist > 33 && dist < 60, "stopping distance (m)", dist);
+    check(peakFront > staticFront * 1.15, "load moves to the front axle: peak / static", peakFront / staticFront);
+    check(std::fabs(car.Position().y) < 0.01, "stays straight: lateral drift (m)", car.Position().y);
+  }
+
+  // 4. Coasting: no energy is created.
+  {
+    printf("[coast]\n");
+    Vehicle car;
+    car.SetVelocity(Vec2(30, 0), 0);
+    double prev = car.Speed(), maxGain = 0;
+    for (int i = 0; i < 240 * 10; i++) {
+      car.Step(dt, Controls());
+      maxGain = std::max(maxGain, car.Speed() - prev);
+      prev = car.Speed();
+    }
+    check(maxGain < 1e-6, "largest speed gain per step while coasting (m/s)", maxGain);
+    check(car.Speed() < 30 && car.Speed() > 15, "speed after 10 s coasting from 30 m/s", car.Speed());
+  }
+
+  // 5. Low-speed cornering follows the kinematic (Ackermann) yaw rate.
+  {
+    printf("[kinematic cornering]\n");
+    Vehicle car;
+    car.SetVelocity(Vec2(5, 0), 0);
+    double steer = 0.1;
+    for (int i = 0; i < 240 * 8; i++) car.Step(dt, Cruise(car, 5, steer / car.spec.maxSteer));
+    double expected = car.ForwardSpeed() * std::tan(car.SteerAngle()) / car.spec.wheelbase;
+    check(std::fabs(car.YawRate() / expected - 1) < 0.1, "yaw rate / kinematic yaw rate", car.YawRate() / expected);
+  }
+
+  // 6. Skidpad: constant steering, speed ramped up slowly; the lateral acceleration peaks
+  //    at the grip limit and the car understeers (front saturates first).
+  double skidpad = 0;
+  {
+    printf("[skidpad]\n");
+    Vehicle car;
+    car.SetVelocity(Vec2(8, 0), 0);
+    double steer = 0.09;   // rad of road-wheel angle
+    double target = 8, maxAy = 0, maxSlip = 0;
+    for (int i = 0; i < 240 * 60; i++) {
+      target += 0.25 * dt;
+      car.Step(dt, Cruise(car, target, steer / car.spec.maxSteer));
+      maxAy = std::max(maxAy, std::fabs(car.Acceleration().y));
+      maxSlip = std::max(maxSlip, std::fabs(car.BodySlip()));
+    }
+    skidpad = maxAy / kGravity;
+    check(skidpad > 0.85 && skidpad < 1.2, "peak lateral acceleration (g)", skidpad);
+    check(maxSlip < 0.2, "stays stable (understeer): max body slip (rad)", maxSlip);
+  }
+
+  // 7. Mirror symmetry and determinism.
+  {
+    printf("[symmetry, determinism]\n");
+    auto run = [&](double steer) {
+      Vehicle car;
+      for (int i = 0; i < 240 * 6; i++) car.Step(dt, Controls{steer, 0.6, 0});
+      return car;
+    };
+    Vehicle l = run(0.5), r = run(-0.5), l2 = run(0.5);
+    check(std::fabs(l.Position().y + r.Position().y) < 1e-9 && std::fabs(l.Yaw() + r.Yaw()) < 1e-9,
+          "left/right mirror error (m)", std::fabs(l.Position().y + r.Position().y));
+    check(l.Position().x == l2.Position().x && l.Yaw() == l2.Yaw(), "repeat run is bit-identical", 1);
+  }
+
+  // 8. Power oversteer: 80% throttle mid-corner. With the centre of gravity forward the
+  //    driven rear wheels carry less load, spin up and the tail steps out; moving it back
+  //    gives them more traction.
+  {
+    printf("[power oversteer]\n");
+    auto run = [&](double cgToFront) {
+      CarSpec spec;
+      spec.cgToFront = cgToFront;
+      Vehicle car(spec);
+      car.SetVelocity(Vec2(12, 0), 0);
+      double maxSlip = 0;
+      for (int i = 0; i < 240 * 10; i++) {
+        bool floor = car.Time() > 6;
+        Controls c = floor ? Controls{0.35, 0.8, 0} : Cruise(car, 12, 0.35);
+        car.Step(dt, c);
+        if (floor && car.Time() < 7.5) maxSlip = std::max(maxSlip, std::fabs(car.BodySlip()));
+      }
+      return maxSlip;
+    };
+    double front = run(1.05), rear = run(1.55);
+    check(front > 0.3, "CG forward (60% front): max body slip after 80% throttle (rad)", front);
+    check(rear < front / 2, "CG back (40% front): max body slip, much smaller", rear);
+  }
+
+  // 9. Reverse: hold the brake at a standstill.
+  {
+    printf("[reverse]\n");
+    Vehicle car;
+    for (int i = 0; i < 240 * 4; i++) car.Step(dt, Controls{0, 0, 1});
+    check(car.Gear() == -1 && car.ForwardSpeed() < -1, "speed after holding brake 4 s (m/s)", car.ForwardSpeed());
+    Vehicle noRev;
+    noRev.allowReverse = false;
+    for (int i = 0; i < 240 * 4; i++) noRev.Step(dt, Controls{0, 0, 1});
+    check(noRev.Gear() == 1 && std::fabs(noRev.ForwardSpeed()) < 1e-9, "allowReverse = false stays put (m/s)", noRev.ForwardSpeed());
+  }
+
+  // 9b. Pulling away from a standstill on every surface, with and without traction control
+  //     (rolling resistance must not hold the wheels still).
+  {
+    printf("[pull away]\n");
+    SurfaceGrip grip;
+    const char *names[3] = {"asphalt", "curb", "grass"};
+    WheelSurface surfaces[3] = {grip.asphalt, grip.curb, grip.grass};
+    for (int k = 0; k < 3; k++) {
+      for (int tcs = 0; tcs <= 1; tcs++) {
+        Vehicle car;
+        car.tcsAssist = tcs;
+        for (WheelSurface &ws : car.surface) ws = surfaces[k];
+        for (int i = 0; i < 240 * 3; i++) car.Step(dt, Controls{0, 1, 0});
+        char what[80];
+        snprintf(what, sizeof what, "%s, TCS %s: speed after 3 s full throttle (m/s)", names[k], tcs ? "on" : "off");
+        check(car.ForwardSpeed() > (k == 2 ? 2.5 : 10.0), what, car.ForwardSpeed());   // grass: full wheelspin, ~1.5 m/s^2
+      }
+    }
+    Vehicle rest;
+    for (WheelSurface &ws : rest.surface) ws = grip.grass;
+    for (int i = 0; i < 240 * 5; i++) rest.Step(dt, Controls());
+    check(rest.Speed() < 1e-9, "parked on grass stays put (m/s)", rest.Speed());
+  }
+
+  // 10. Keyboard ramps: full value in the expected time, slower steering at speed.
+  {
+    printf("[keyboard input]\n");
+    KeyboardDriver kb;
+    KeyboardState k;
+    k.throttle = true;
+    k.left = true;
+    double tThrottle = -1, tSteer = -1;
+    for (int i = 1; i <= 120; i++) {
+      Controls c = kb.Update(k, 1.0 / 60, 0);
+      if (tThrottle < 0 && c.throttle >= 1) tThrottle = i / 60.0;
+      if (tSteer < 0 && c.steer >= 1) tSteer = i / 60.0;
+    }
+    check(std::fabs(tThrottle - 0.4) < 0.05, "throttle 0 -> 1 (s)", tThrottle);
+    check(std::fabs(tSteer - 0.4) < 0.05, "steer 0 -> full lock at rest (s)", tSteer);
+    KeyboardDriver fast;
+    for (int i = 0; i < 6; i++) fast.Update(k, 1.0 / 60, 40);
+    check(fast.Current().steer < 0.1, "steer after 0.1 s at 40 m/s", fast.Current().steer);
+    k = KeyboardState();
+    for (int i = 0; i < 60; i++) kb.Update(k, 1.0 / 60, 0);
+    check(kb.Current().steer == 0 && kb.Current().throttle == 0, "released keys return to zero", 0);
+  }
+
+  // 11. Tracks: the reference circuit and random ones are valid and reproducible.
+  {
+    printf("[tracks]\n");
+    Track std1 = Track::Standard();
+    check(std1.Valid(), "standard track valid, length (m)", std1.length);
+    check(std1.minRadius >= std1.wallOffset + 3, "standard track tightest radius (m)", std1.minRadius);
+    int valid = 0;
+    double minLen = 1e9, maxLen = 0;
+    bool repeat = true;
+    for (uint32_t seed = 1; seed <= 20; seed++) {
+      Track t = Track::Random(seed);
+      valid += t.Valid();
+      minLen = std::min(minLen, t.length);
+      maxLen = std::max(maxLen, t.length);
+      if (seed <= 3) repeat = repeat && Track::Random(seed).length == t.length;
+    }
+    check(valid == 20, "random tracks valid (of 20)", valid);
+    printf("       random track lengths %.0f .. %.0f m\n", minLen, maxLen);
+    check(repeat, "same seed gives the same track", 1);
+
+    double worstS = 0, worstLat = 0;
+    for (int i = 0; i < (int)std1.points.size(); i += 7) {
+      double s = std1.points[i].s + 0.7;
+      Vec2 p = std1.PointAt(s, 3.0);
+      TrackProjection pr = std1.Project(p);
+      worstS = std::max(worstS, std::fabs(std1.Delta(pr.s, s)));
+      worstLat = std::max(worstLat, std::fabs(pr.lateral - 3.0));
+    }
+    check(worstS < 0.1 && worstLat < 0.1, "projection round trip error (m)", std::max(worstS, worstLat));
+    double worstRay = 0;
+    for (int i = 0; i < (int)std1.points.size(); i += 13) {
+      const TrackPoint &p = std1.points[i];
+      worstRay = std::max(worstRay, std::fabs(std1.Raycast(p.pos, p.normal, 200) - std1.wallOffset));
+      worstRay = std::max(worstRay, std::fabs(std1.Raycast(p.pos, -p.normal, 200) - std1.wallOffset));
+    }
+    check(worstRay < 0.3, "sideways ray to the wall - wall offset (m)", worstRay);
+  }
+
+  auto kineticEnergy = [](const Vehicle &c) {
+    return 0.5 * c.spec.mass * Dot(c.Velocity(), c.Velocity()) + 0.5 * c.YawInertia() * c.YawRate() * c.YawRate();
+  };
+
+  // 12. Wall impacts: no energy gain, bounce with restitution, no tunnelling.
+  {
+    printf("[wall collision]\n");
+    World w;
+    int i = w.AddCar();
+    const TrackPoint &tp = w.track.points[30];   // on the first straight
+    double heading = std::atan2(tp.normal.y, tp.normal.x);   // facing the left wall
+    {
+      Vehicle &car = w.cars[i];
+      car.Reset(tp.pos + tp.normal * (w.track.wallOffset - car.spec.BodyFront() + 0.05), heading);
+      car.SetVelocity(tp.normal * 20.0, 0.3);
+      double ke0 = kineticEnergy(car);
+      std::vector<int> scratch;
+      CollisionResult r = CollideWalls(car, w.track, w.collision, scratch);
+      double ke1 = kineticEnergy(car);
+      check(r.contacts > 0 && ke1 <= ke0 * (1 + 1e-9), "one impact: kinetic energy after / before", ke1 / ke0);
+      double vn = Dot(car.Velocity(), tp.normal);
+      check(vn < 0 && -vn < 0.4 * 20, "one impact: rebound speed (m/s)", -vn);
+    }
+    // drive into the wall at an angle and keep pushing
+    Vehicle &car = w.cars[i];
+    car.Reset(tp.pos, std::atan2(tp.tangent.y, tp.tangent.x) + 0.5);
+    car.SetVelocity(Rotate(tp.tangent, 0.5) * 25.0, 0);
+    double deepest = 0;
+    std::vector<Controls> c(1, Controls{0, 1, 0});
+    for (int k = 0; k < 240 * 3; k++) {
+      w.Step(c);
+      Vec2 corners[4];
+      w.cars[i].Corners(corners);
+      for (const Vec2 &p : corners) {
+        TrackProjection pr = w.track.Project(p, w.status[i].hint);
+        deepest = std::max(deepest, pr.distance - w.track.wallOffset);
+      }
+    }
+    check(deepest < 0.25, "glancing hit at 25 m/s: deepest corner past the wall (m)", deepest);
+    check(w.status[i].wallImpulseTotal > 0, "wall impulse recorded (N s)", w.status[i].wallImpulseTotal);
+  }
+
+  // 13. Car-car impacts conserve momentum and push the other car.
+  {
+    printf("[car collision]\n");
+    CarSpec spec;
+    Vehicle a(spec), b(spec);
+    double len = spec.BodyFront() + spec.BodyRear();
+    b.Reset(Vec2(0, 0), 0);
+    a.Reset(Vec2(-len + 0.1, 0.4), 0);   // rear-ends b, slightly off-centre
+    a.SetVelocity(Vec2(15, 0), 0);
+    Vec2 p0 = a.Velocity() * a.spec.mass + b.Velocity() * b.spec.mass;
+    double e0 = kineticEnergy(a) + kineticEnergy(b);
+    CollisionResult r = CollideCars(a, b, CollisionParams());
+    Vec2 p1 = a.Velocity() * a.spec.mass + b.Velocity() * b.spec.mass;
+    double e1 = kineticEnergy(a) + kineticEnergy(b);
+    check(r.contacts > 0 && (p1 - p0).Length() < 1e-6, "momentum change (kg m/s)", (p1 - p0).Length());
+    check(e1 <= e0 * (1 + 1e-9), "kinetic energy after / before", e1 / e0);
+    check(b.ForwardSpeed() > 5 && a.ForwardSpeed() < b.ForwardSpeed(), "pushed car speed (m/s)", b.ForwardSpeed());
+    check(std::fabs(b.YawRate()) > 0.01, "off-centre hit spins the car (rad/s)", b.YawRate());
+
+    // in the world: a fast car runs into a slow one; they separate, no lasting overlap
+    World w;
+    w.AddCar();
+    w.AddCar();
+    const TrackPoint &tp = w.track.points[25];
+    double h = std::atan2(tp.tangent.y, tp.tangent.x);
+    w.cars[0].Reset(tp.pos + tp.tangent * 20.0, h);
+    w.cars[0].SetVelocity(tp.tangent * 5.0, 0);
+    w.cars[1].Reset(tp.pos, h);
+    w.cars[1].SetVelocity(tp.tangent * 25.0, 0);
+    double overlapAtEnd = 0;
+    std::vector<Controls> c = {Controls{0, 0.2, 0}, Controls{0, 1, 0}};
+    for (int k = 0; k < 240 * 3; k++) w.Step(c);
+    Vec2 corners[4];
+    w.cars[1].Corners(corners);
+    for (const Vec2 &p : corners) {
+      double depth;
+      Vec2 n;
+      if (Detail::PointInBox(w.cars[0], p, depth, n)) overlapAtEnd = std::max(overlapAtEnd, depth);
+    }
+    check(w.status[0].carImpulseTotal > 1000, "rear-end impulse (N s)", w.status[0].carImpulseTotal);
+    check(overlapAtEnd < 0.05, "overlap after 3 s of pushing (m)", overlapAtEnd);
+  }
+
+  // 14. The scripted driver laps the tracks without touching the walls.
+  {
+    printf("[bot laps]\n");
+    for (int k = 0; k <= 5; k++) {
+      World w(k == 0 ? Track::Standard() : Track::Random(k));
+      w.AddCar();
+      w.cars[0].tcsAssist = w.cars[0].absAssist = true;
+      w.cars[0].allowReverse = false;
+      BotDriver bot;
+      std::vector<Controls> c(1);
+      int target = k == 0 ? 2 : 1;
+      for (int step = 0; step < 240 * 400 && w.status[0].lap < target; step++) {
+        if (step % 4 == 0) c[0] = bot.Drive(w, 0);
+        w.Step(c);
+      }
+      const CarStatus &st = w.status[0];
+      char what[96];
+      snprintf(what, sizeof what, "%s %d: %d lap(s), best %.1f s, wall impulse (N s)",
+               k == 0 ? "standard" : "random", k, st.lap, st.bestLap);
+      check(st.lap >= target && st.wallImpulseTotal == 0, what, st.wallImpulseTotal);
+    }
+  }
+
+  // 15. Sensors: wall distances, cars in the rays, track points ahead.
+  {
+    printf("[sensors]\n");
+    World w;
+    w.AddCar();
+    w.AddCar();
+    const TrackPoint &tp = w.track.points[30];   // first straight
+    double h = std::atan2(tp.tangent.y, tp.tangent.x);
+    w.cars[0].Reset(tp.pos, h);
+    w.cars[1].Reset(tp.pos + tp.tangent * 20.0, h);
+    w.Step(std::vector<Controls>(2));
+    SensorConfig cfg;
+    SensorReading r = ReadSensors(w, 0, cfg);
+    double left = 0, right = 0, front = 0;
+    RayHit frontHit = RayHit::None;
+    for (size_t i = 0; i < r.angle.size(); i++) {
+      if (std::fabs(r.angle[i] - kPi / 2) < 1e-9) left = r.distance[i];
+      if (std::fabs(r.angle[i] + kPi / 2) < 1e-9) right = r.distance[i];
+      if (std::fabs(r.angle[i]) < 1e-9) { front = r.distance[i]; frontHit = r.hit[i]; }
+    }
+    check((int)r.angle.size() == cfg.frontRays + (int)cfg.rearRays.size(), "ray count", (double)r.angle.size());
+    check(std::fabs(left - w.track.wallOffset) < 0.5 && std::fabs(right - w.track.wallOffset) < 0.5,
+          "side rays to the walls (m)", left);
+    double expect = 20 - w.cars[1].spec.BodyRear();
+    check(frontHit == RayHit::Car && std::fabs(front - expect) < 0.3, "forward ray hits the car ahead (m)", front);
+    check(std::fabs(r.ahead[0].x - cfg.aheadSpacing) < 0.5 && std::fabs(r.ahead[0].y) < 0.5,
+          "first track point ahead, forward distance (m)", r.ahead[0].x);
+    check(RayCar(w.cars[1].Position(), Vec2(1, 0), w.cars[1]) > 1e17, "ray starting inside a car is ignored", 1);
+  }
+
+  printf("%s: %d failed check(s)\n", failed ? "FAILED" : "PASSED", failed);
+  return failed;
+}
+
+// ===================================================================== race GUI
+
+namespace
+{
+  struct GuiOptions
+  {
+    long trackSeed = -1;   // -1: the standard circuit
+    int bots = 3;
+    bool spectate = false;
+    std::string shot;      // --shot FILE: save a screenshot after a few seconds and quit
+    int shotCam = -1;      // --cam N: start in camera mode N (0 god, 1 chase, 2 top)
+    double shotTime = 6.0;
+  };
+
+  const Color kPaints[8] = {{200, 40, 45, 255}, {40, 90, 200, 255}, {240, 190, 40, 255}, {40, 160, 90, 255},
+                            {240, 120, 30, 255}, {130, 60, 180, 255}, {30, 170, 190, 255}, {235, 235, 235, 255}};
+
+  // Recent path of every car, coloured by speed (god / top views).
+  class Trails
+  {
+  public:
+    void Update(const World &w)
+    {
+      if (m_points.size() != w.cars.size()) m_points.assign(w.cars.size(), {});
+      for (size_t i = 0; i < w.cars.size(); i++) {
+        auto &q = m_points[i];
+        Vec2 p = w.cars[i].Position();
+        if (!q.empty() && (p - q.back().pos).Length() > 25) q.clear();   // respawned
+        if (q.empty() || w.time - q.back().t >= 0.1) q.push_back({p, w.cars[i].Speed(), w.time});
+        while (!q.empty() && w.time - q.front().t > 8.0) q.pop_front();
+      }
+    }
+    void Draw() const
+    {
+      rlBegin(RL_TRIANGLES);
+      for (const auto &q : m_points) {
+        for (size_t k = 1; k < q.size(); k++) {
+          Vec2 a = q[k - 1].pos, b = q[k].pos, d = b - a;
+          double l = d.Length();
+          if (l < 1e-3) continue;
+          Vec2 n = Vec2(-d.y, d.x) * (0.3 / l);
+          Color c = Ui::SpeedColor(q[k].speed);
+          c.a = (unsigned char)(70 + 150 * k / q.size());
+          rlColor4ub(c.r, c.g, c.b, c.a);
+          Vector3 p0 = To3(a + n, 0.06), p1 = To3(b + n, 0.06), p2 = To3(b - n, 0.06), p3 = To3(a - n, 0.06);
+          rlVertex3f(p0.x, p0.y, p0.z); rlVertex3f(p1.x, p1.y, p1.z); rlVertex3f(p2.x, p2.y, p2.z);
+          rlVertex3f(p0.x, p0.y, p0.z); rlVertex3f(p2.x, p2.y, p2.z); rlVertex3f(p3.x, p3.y, p3.z);
+        }
+      }
+      rlEnd();
+    }
+
+  private:
+    struct Point { Vec2 pos; double speed, t; };
+    std::vector<std::deque<Point>> m_points;
+  };
+
+  void DrawRays3D(const Vehicle &car, const SensorReading &sr)
+  {
+    Vector3 o = To3(car.Position(), 0.6);
+    for (size_t i = 0; i < sr.distance.size(); i++) {
+      Vec2 d = Rotate(Vec2(1, 0), car.Yaw() + sr.angle[i]);
+      Vector3 e = To3(car.Position() + d * sr.distance[i], 0.6);
+      Color c = sr.hit[i] == RayHit::Car ? Color{255, 60, 60, 255}
+              : sr.hit[i] == RayHit::Wall ? Color{255, 170, 40, 255} : Color{150, 160, 170, 255};
+      DrawLine3D(o, e, c);
+      if (sr.hit[i] != RayHit::None) DrawCube(e, 0.35f, 0.35f, 0.35f, c);
+    }
+    for (const Vec2 &p : sr.ahead) DrawCube(To3(car.Position() + Rotate(p, car.Yaw()), 0.3), 0.5f, 0.5f, 0.5f, Color{80, 220, 230, 255});
+  }
+
+  struct ViewToggles
+  {
+    bool hud = true, race = true, driver = true, tires = true, sensors = true, pip = true, trails = true, rays = false;
+  };
+}
+
+int RunGui(const GuiOptions &opt)
+{
+  SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE);
+  InitWindow(1440, 900, "Racer");
+  SetTargetFPS(60);
+  rlSetClipPlanes(0.3, 6000.0);
+
+  Track track = opt.trackSeed < 0 ? Track::Standard() : Track::Random((uint32_t)opt.trackSeed);
+  World world(track);
+  std::vector<BotDriver> bots;
+  std::vector<std::string> names;
+  std::mt19937 rng(opt.trackSeed < 0 ? 7 : (uint32_t)opt.trackSeed);
+  std::uniform_real_distribution<double> u(0.0, 1.0);
+  int nBots = std::max(opt.spectate ? 1 : 0, opt.bots);
+  for (int i = 0; i < nBots; i++) {
+    int c = world.AddCar();
+    Vehicle &car = world.cars[c];
+    car.tcsAssist = car.absAssist = true;
+    car.allowReverse = false;
+    BotDriver b;
+    b.skill = 0.92 + 0.1 * u(rng);
+    b.lane = (u(rng) - 0.5) * 3.0;
+    bots.push_back(b);
+    names.push_back(TextFormat("BOT %d", i + 1));
+  }
+  int player = -1;
+  if (!opt.spectate) {
+    player = world.AddCar();
+    world.cars[player].tcsAssist = world.cars[player].absAssist = true;
+    names.push_back("YOU");
+  }
+
+  Scene scene;
+  scene.Build(world.track, opt.trackSeed < 0 ? 0 : (uint32_t)opt.trackSeed);
+  std::vector<CarModel> models(world.cars.size());
+  std::vector<Color> colors(world.cars.size());
+  for (size_t i = 0; i < models.size(); i++) {
+    CarLook look;
+    look.paint = (int)i == player ? kPaints[0] : kPaints[1 + i % 7];
+    look.stripe = (look.paint.r + look.paint.g + look.paint.b > 600) ? Color{30, 30, 30, 255} : Color{245, 245, 245, 255};
+    colors[i] = look.paint;
+    models[i].Load(world.cars[i].spec, look, scene.shader);
+  }
+  Effects fx;
+  fx.Load();
+  Minimap minimap;
+  minimap.Build(world.track);
+  Telemetry telemetry;
+  Trails trails;
+  SensorConfig sensorCfg;
+  AiInfo noAi;
+  RenderTexture2D pipTex = LoadRenderTexture(400, 225);
+
+  KeyboardDriver keyboard;
+  CameraRig rig, pipRig;
+  rig.mode = player >= 0 ? CamMode::Chase : CamMode::God;
+  if (opt.shotCam >= 0) rig.mode = (CamMode)opt.shotCam;
+  int selected = player >= 0 ? player : 0;
+  std::vector<double> stuck(world.cars.size(), 0.0);
+  std::vector<Controls> controls(world.cars.size());
+  ViewToggles show;
+  bool paused = false, help = false;
+  double accum = 0;
+
+  // Everything in the 3D world, for the main view and the picture-in-picture.
+  auto drawWorld = [&](const Camera3D &cam, bool ortho, bool overlays, const SensorReading *rays) {
+    BeginMode3D(cam);
+    rlDisableBackfaceCulling();   // meshes are lit two-sided; winding does not matter
+    scene.SetCamera(cam, ortho);
+    scene.Draw();
+    fx.DrawGround();
+    if (overlays && show.trails) trails.Draw();
+    for (size_t i = 0; i < world.cars.size(); i++) DrawCarShadow(world.cars[i]);
+    for (size_t i = 0; i < world.cars.size(); i++) models[i].Draw(world.cars[i]);
+    fx.DrawParticles(cam);
+    if (rays) DrawRays3D(world.cars[selected], *rays);
+    if (overlays) {
+      Vector3 p = To3(world.cars[selected].Position(), 0.05);
+      DrawCircle3D(p, 3.4f, Vector3{1, 0, 0}, 90, Color{255, 230, 80, 255});
+      DrawCircle3D(p, 3.5f, Vector3{1, 0, 0}, 90, Color{255, 230, 80, 255});
+    }
+    rlDrawRenderBatchActive();    // flush immediate-mode geometry (trails, skid marks) while culling is still off
+    rlEnableBackfaceCulling();
+    EndMode3D();
+  };
+
+  while (!WindowShouldClose()) {
+    float frame = std::min(GetFrameTime(), 0.05f);
+    // ---- keys ----
+    if (IsKeyPressed(KEY_C)) rig.Cycle();
+    if (IsKeyPressed(KEY_TAB)) selected = (selected + 1) % (int)world.cars.size();
+    if (IsKeyPressed(KEY_HOME)) rig.ShowWholeTrack(world.track);
+    if (IsKeyPressed(KEY_P)) paused = !paused;
+    if (IsKeyPressed(KEY_H) || IsKeyPressed(KEY_F1)) help = !help;
+    if (IsKeyPressed(KEY_ZERO)) show.hud = !show.hud;
+    if (IsKeyPressed(KEY_ONE)) show.race = !show.race;
+    if (IsKeyPressed(KEY_TWO)) show.driver = !show.driver;
+    if (IsKeyPressed(KEY_THREE)) show.tires = !show.tires;
+    if (IsKeyPressed(KEY_FOUR)) show.sensors = !show.sensors;
+    if (IsKeyPressed(KEY_FIVE)) show.pip = !show.pip;
+    if (IsKeyPressed(KEY_SIX)) show.trails = !show.trails;
+    if (IsKeyPressed(KEY_SEVEN)) show.rays = !show.rays;
+    if (IsKeyPressed(KEY_R)) {
+      world.Respawn(player >= 0 ? player : selected);
+      keyboard.Reset();
+    }
+    if (player >= 0) {
+      Vehicle &pc = world.cars[player];
+      if (IsKeyPressed(KEY_T)) pc.tcsAssist = !pc.tcsAssist;
+      if (IsKeyPressed(KEY_B)) pc.absAssist = !pc.absAssist;
+      if (IsKeyPressed(KEY_LEFT_BRACKET)) pc.spec.cgToFront = std::min(pc.spec.cgToFront + 0.05, pc.spec.wheelbase - 0.6);
+      if (IsKeyPressed(KEY_RIGHT_BRACKET)) pc.spec.cgToFront = std::max(pc.spec.cgToFront - 0.05, 0.6);
+      if (IsKeyPressed(KEY_MINUS)) pc.spec.cgHeight = std::max(pc.spec.cgHeight - 0.05, 0.25);
+      if (IsKeyPressed(KEY_EQUAL)) pc.spec.cgHeight = std::min(pc.spec.cgHeight + 0.05, 1.0);
+      pc.UpdateGeometry();
+    }
+    if ((rig.mode == CamMode::God || rig.mode == CamMode::Top) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+      Vec2 g;
+      if (rig.MouseGround(g)) {
+        double best = 8.0;
+        for (size_t i = 0; i < world.cars.size(); i++) {
+          double d = (world.cars[i].Position() - g).Length();
+          if (d < best) { best = d; selected = (int)i; }
+        }
+      }
+    }
+
+    // ---- drivers ----
+    for (size_t i = 0; i < bots.size(); i++) controls[i] = bots[i].Drive(world, (int)i);
+    if (player >= 0 && !opt.shot.empty()) {
+      controls[player] = BotDriver().Drive(world, player);   // screenshot runs: a bot drives the player car
+    }
+    else if (player >= 0) {
+      KeyboardState k;
+      k.left = IsKeyDown(KEY_LEFT);
+      k.right = IsKeyDown(KEY_RIGHT);
+      k.throttle = IsKeyDown(KEY_UP);
+      k.brake = IsKeyDown(KEY_DOWN);
+      k.fine = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+      Controls c = keyboard.Update(k, frame, world.cars[player].Speed());
+      if (IsGamepadAvailable(0)) {   // reserved: an analogue pad overrides the keyboard when used
+        Controls g = GamepadControls(GetGamepadAxisMovement(0, GAMEPAD_AXIS_LEFT_X),
+                                     GetGamepadAxisMovement(0, GAMEPAD_AXIS_RIGHT_TRIGGER),
+                                     GetGamepadAxisMovement(0, GAMEPAD_AXIS_LEFT_TRIGGER));
+        if (g.steer != 0 || g.throttle > 0 || g.brake > 0) c = g;
+      }
+      controls[player] = c;
+    }
+
+    // ---- simulate ----
+    if (!paused) {
+      accum += frame;
+      while (accum >= kPhysicsDt) {
+        world.Step(controls);
+        accum -= kPhysicsDt;
+      }
+      // bots that are stuck or facing the wrong way go back on the track
+      for (size_t i = 0; i < bots.size(); i++) {
+        bool slow = world.cars[i].Speed() < 1.0;
+        stuck[i] = slow || world.status[i].wrongWayTime > 0 ? stuck[i] + frame : 0;
+        if (stuck[i] > 3.0) { world.Respawn((int)i); stuck[i] = 0; }
+      }
+      fx.Update(world, frame);
+      trails.Update(world);
+      telemetry.Record(world, selected);
+    }
+    rig.Update(world, selected, frame, true);
+    SensorReading sensors = ReadSensors(world, selected, sensorCfg);
+
+    // picture-in-picture: chase view of the selected car, or a close top view in chase mode
+    bool pip = show.hud && show.pip;
+    if (pip) {
+      pipRig.mode = rig.mode == CamMode::Chase ? CamMode::Top : CamMode::Chase;
+      pipRig.Update(world, selected, frame, false);
+      BeginTextureMode(pipTex);
+      ClearBackground(scene.horizon);
+      DrawRectangleGradientV(0, 0, pipTex.texture.width, pipTex.texture.height, scene.sky, scene.horizon);
+      drawWorld(pipRig.cam, pipRig.mode == CamMode::Top, pipRig.mode == CamMode::Top, nullptr);
+      EndTextureMode();
+    }
+
+    // ---- draw ----
+    std::vector<int> order = world.Standings();
+    std::vector<int> place(world.cars.size());
+    for (size_t k = 0; k < order.size(); k++) place[order[k]] = (int)k + 1;
+    int sw = GetScreenWidth(), sh = GetScreenHeight();
+
+    BeginDrawing();
+    ClearBackground(scene.horizon);
+    scene.DrawSky();
+    drawWorld(rig.cam, rig.mode == CamMode::Top, rig.mode != CamMode::Chase, show.rays ? &sensors : nullptr);
+
+    // name tags
+    for (size_t i = 0; i < world.cars.size(); i++) {
+      if (rig.mode == CamMode::Chase && (int)i == selected) continue;
+      Vector3 head = To3(world.cars[i].Position(), 2.4);
+      if (rig.mode != CamMode::Top) {
+        Vector3 toCar = Vector3Subtract(head, rig.cam.position), view = Vector3Subtract(rig.cam.target, rig.cam.position);
+        if (Vector3DotProduct(toCar, view) <= 0) continue;   // behind the camera
+      }
+      Vector2 sp = GetWorldToScreen(head, rig.cam);
+      const char *tag = TextFormat("%d %s", place[i], names[i].c_str());
+      int tw = MeasureText(tag, 16);
+      Color bg = (int)i == selected ? Color{255, 210, 60, 220} : Color{0, 0, 0, 150};
+      DrawRectangle((int)sp.x - tw / 2 - 4, (int)sp.y - 20, tw + 8, 20, bg);
+      DrawText(tag, (int)sp.x - tw / 2, (int)sp.y - 18, 16, (int)i == selected ? BLACK : RAYWHITE);
+    }
+
+    if (show.hud) {
+      float standH = 34.0f + 20.0f * world.cars.size();
+      if (show.race) DrawRacePanel(Rectangle{10, 10, 330, 400}, world, selected, names[selected], place[selected], minimap, colors);
+      DrawStandings(Rectangle{(float)sw - 230, 10, 220, standH}, world, selected, names, colors);
+      if (pip) {
+        Rectangle dst{(float)sw - 760, 10, 400, 225};
+        DrawRectangle((int)dst.x - 3, (int)dst.y - 3, (int)dst.width + 6, (int)dst.height + 6, Color{12, 16, 22, 200});
+        DrawTexturePro(pipTex.texture, Rectangle{0, 0, 400, -225}, dst, Vector2{0, 0}, 0, WHITE);
+        DrawText(TextFormat("%s  %s", names[selected].c_str(), CamModeName(pipRig.mode)), (int)dst.x + 6,
+                 (int)(dst.y + dst.height - 18), 14, RAYWHITE);
+      }
+      if (show.sensors) DrawSensorPanel(Rectangle{(float)sw - 340, standH + 20, 330, SensorPanelHeight(noAi)}, sensors, sensorCfg, noAi);
+      if (show.driver) DrawDriverPanel(Rectangle{10, (float)sh - 290, 440, 280}, world.cars[selected], telemetry, false);
+      if (show.tires) DrawTirePanel(Rectangle{(float)sw - 530, (float)sh - 310, 520, 300}, world.cars[selected],
+                                    world.status[selected], telemetry);
+    }
+    if (paused) DrawText("PAUSED", sw / 2 - 60, 20, 30, RED);
+    if (help) {
+      const char *lines[] = {
+        "DRIVE    arrows (hold Down at a stop to reverse)   Shift fine control   R back on track",
+        "         T traction control   B ABS   [ ] CG back / forward   - = CG lower / higher",
+        "CAMERA   C god / chase / top   Tab or click: select car   Z auto-frame / follow   Home whole track",
+        "         god view: right-drag orbit, wheel zoom, WASD / middle-drag pan",
+        "PANELS   0 all   1 race   2 driver   3 tires   4 AI view   5 picture-in-picture",
+        "         6 speed trails   7 sensor rays in 3D        P pause   H help",
+      };
+      int n = 6, bw = 860, bh = 28 * n + 50;
+      Rectangle r{(float)(sw - bw) / 2, (float)(sh - bh) / 2, (float)bw, (float)bh};
+      Ui::Box(r, "KEYS");
+      for (int k = 0; k < n; k++) DrawText(lines[k], (int)r.x + 20, (int)r.y + 36 + 28 * k, 18, RAYWHITE);
+    }
+    else {
+      const char *hint = "H: keys";
+      DrawText(hint, sw / 2 - MeasureText(hint, 16) / 2, sh - 22, 16, Color{255, 255, 255, 160});
+    }
+    DrawFPS(sw / 2 + 60, sh - 22);
+    EndDrawing();
+    if (!opt.shot.empty() && world.time >= opt.shotTime) {
+      TakeScreenshot(opt.shot.c_str());
+      break;
+    }
+  }
+
+  UnloadRenderTexture(pipTex);
+  fx.Unload();
+  for (CarModel &m : models) m.Unload();
+  scene.Unload();
+  CloseWindow();
+  return 0;
+}
+
+int main(int argc, char **argv)
+{
+  GuiOptions opt;
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--check") == 0) return RunChecks();
+    else if (strcmp(argv[i], "--track") == 0 && i + 1 < argc) opt.trackSeed = atol(argv[++i]);
+    else if (strcmp(argv[i], "--bots") == 0 && i + 1 < argc) opt.bots = atoi(argv[++i]);
+    else if (strcmp(argv[i], "--spectate") == 0) opt.spectate = true;
+    else if (strcmp(argv[i], "--shot") == 0 && i + 1 < argc) opt.shot = argv[++i];
+    else if (strcmp(argv[i], "--cam") == 0 && i + 1 < argc) opt.shotCam = atoi(argv[++i]);
+    else if (strcmp(argv[i], "--shot-time") == 0 && i + 1 < argc) opt.shotTime = atof(argv[++i]);
+  }
+  return RunGui(opt);
+}

@@ -1,0 +1,68 @@
+#ifndef __RACER_BOT_H__
+#define __RACER_BOT_H__
+
+// Scripted driver (header-only). Steering: curvature feed-forward with understeer
+// compensation, plus the angle between the direction of travel and the track (this also
+// counter-steers slides), plus a pull towards its lane. Speed: the limit from the
+// curvature ahead (v = sqrt(mu g / |k|), reduced by the distance left to brake), easing off
+// the throttle while sliding. A test driver, a spectator field and later a race opponent.
+
+#include <algorithm>
+#include <cmath>
+#include "world.h"
+
+namespace Racer
+{
+  struct BotDriver
+  {
+    double skill = 1.0;      // scales cornering and braking limits
+    double lane = 0.0;       // preferred lateral offset (m, + left)
+    double lateralGrip = 0.78; // share of g it plans to corner with
+    double brakeDecel = 6.0;   // m/s^2 it plans to brake with
+
+    Controls Drive(const World &w, int carIndex) const
+    {
+      const Vehicle &car = w.cars[carIndex];
+      const CarStatus &st = w.status[carIndex];
+      const Track &t = w.track;
+      double v = std::max(0.0, car.ForwardSpeed());
+
+      // steering: curvature feed-forward (with understeer compensation), plus the
+      // error between the direction of travel and the track ahead, plus lane offset
+      double preview = 3.0 + 0.3 * v;
+      int ahead = st.hint + (int)std::round(preview / Track::kSpacing);
+      double kappa = t.At(ahead).curvature;
+      Vec2 tangent;
+      t.PointAt(st.s + preview * 0.5, 0, &tangent);
+      Vec2 vel = car.Velocity();
+      double course = vel.Length() > 1.0 ? std::atan2(vel.y, vel.x) : car.Yaw();
+      double headingErr = std::remainder(std::atan2(tangent.y, tangent.x) - course, 2 * kPi);
+      double angle = std::atan(car.spec.wheelbase * kappa) * (1.0 + v * v / 1600.0)
+                   + 0.9 * headingErr
+                   + std::atan(0.6 * (lane - st.lateral) / (v + 3.0));
+      double slip = car.BodySlip();
+
+      // speed: the slowest corner ahead, given the distance left to brake for it
+      double mu = lateralGrip * skill * kGravity, decel = brakeDecel * skill;
+      double horizon = v * v / (2 * decel) + 30;
+      double limit = 1e9;
+      for (double ds = 0; ds < horizon; ds += Track::kSpacing) {
+        int idx = st.hint + (int)std::round(ds / Track::kSpacing);
+        double k = std::fabs(t.At(idx).curvature);
+        double vCorner = k > 1e-6 ? std::sqrt(mu / k) : 1e9;
+        limit = std::min(limit, std::sqrt(vCorner * vCorner + 2 * decel * ds));
+      }
+      Controls c;
+      c.steer = Clamp(angle / car.spec.maxSteer, -1, 1);
+      double err = limit - v;
+      c.throttle = Clamp(0.3 + err * 0.4, 0, 1);
+      c.brake = Clamp(-err * 0.25, 0, 1);
+      if (c.brake > 0) c.throttle = 0;
+      // gentle on the throttle while sliding
+      if (std::fabs(slip) > 0.06) c.throttle = std::min(c.throttle, std::max(0.0, 0.5 - 4 * std::fabs(slip)));
+      return c;
+    }
+  };
+}
+
+#endif
