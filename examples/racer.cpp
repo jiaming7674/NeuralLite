@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -21,6 +22,8 @@
 #include "racer/camera.h"
 #include "racer/sensors.h"
 #include "racer/hud.h"
+#include "racer/race_env.h"
+#include "racer/trainer.h"
 
 using namespace Racer;
 
@@ -30,7 +33,11 @@ using namespace Racer;
 //   run --track N        random circuit N instead (same N, same track)
 //   run --bots N         number of scripted opponents (default 3)
 //   run --spectate       no player car: watch the bots (god view)
-//   run --check          physics, track and collision sanity checks (exit code = failures)
+//   run --check          physics, track, collision and RL-environment checks (exit code = failures)
+//   run --train N        train the TD3 driver for N decisions (--stage 1|2, --resume, --seed S,
+//                        --hidden H, --noise X, --demo N, --model P); keeps the best checkpoint
+//   run --eval N         drive the saved model N tracks (standard + held-out), --laps L
+//   run --eval-bot N     the scripted bot through the same environment, for comparison
 // Keys are listed on screen (H hides the help).
 
 // ===================================================================== checks
@@ -84,7 +91,7 @@ int RunChecks()
     for (int i = 0; i < 240 * 90; i++) {
       car.Step(dt, full);
       if (t100 < 0 && car.ForwardSpeed() >= 100 / 3.6) t100 = car.Time();
-      if (car.Time() < 2) maxRearSlip = std::max(maxRearSlip, car.GetWheel(RL).tire.slipRatio);
+      if (car.Time() < 2) maxRearSlip = std::max(maxRearSlip, car.GetWheel(Racer::RL).tire.slipRatio);
       maxGear = std::max(maxGear, car.Gear());
       topSpeed = std::max(topSpeed, car.ForwardSpeed());
     }
@@ -100,7 +107,7 @@ int RunChecks()
     for (int i = 0; i < 240 * 15 && t100tcs < 0; i++) {
       tcs.Step(dt, full);
       if (tcs.ForwardSpeed() >= 100 / 3.6) t100tcs = tcs.Time();
-      if (tcs.Time() > 0.5 && tcs.Time() < 2) slipTcs = std::max(slipTcs, tcs.GetWheel(RL).tire.slipRatio);
+      if (tcs.Time() > 0.5 && tcs.Time() < 2) slipTcs = std::max(slipTcs, tcs.GetWheel(Racer::RL).tire.slipRatio);
     }
     check(slipTcs < maxRearSlip, "traction control: max rear slip ratio (0.5-2 s)", slipTcs);
     check(t100tcs > 0, "traction control: 0-100 km/h (s)", t100tcs);
@@ -118,7 +125,7 @@ int RunChecks()
     for (int i = 0; i < 240 * 10 && car.ForwardSpeed() > 0.05; i++) {
       car.Step(dt, Controls{0, 0, 1});
       peakFront = std::max(peakFront, car.GetWheel(FL).load + car.GetWheel(FR).load);
-      if (car.ForwardSpeed() > 10) minOmega = std::min(minOmega, std::fabs(car.GetWheel(RL).omega));
+      if (car.ForwardSpeed() > 10) minOmega = std::min(minOmega, std::fabs(car.GetWheel(Racer::RL).omega));
     }
     double dist = car.Position().x - x0;
     if (abs) check(dist > 30 && dist < 45, "stopping distance (m)", dist);
@@ -444,6 +451,78 @@ int RunChecks()
     check(std::fabs(r.ahead[0].x - cfg.aheadSpacing) < 0.5 && std::fabs(r.ahead[0].y) < 0.5,
           "first track point ahead, forward distance (m)", r.ahead[0].x);
     check(RayCar(w.cars[1].Position(), Vec2(1, 0), w.cars[1]) > 1e17, "ray starting inside a car is ignored", 1);
+  }
+
+  // 16. RL environment: observation, action mapping, episode ends, the bot through it.
+  {
+    printf("[rl environment]\n");
+    RaceEnvConfig cfg;
+    cfg.trackPool = 3;
+    RaceEnv env(cfg, 5);
+    double worst = 0;
+    bool finite = true;
+    for (int e = 0; e < 20; e++) {
+      env.Reset();
+      for (int k = 0; k < 40; k++) {
+        Eigen::RowVectorXd o = env.Observe();
+        finite = finite && o.allFinite();
+        worst = std::max(worst, o.cwiseAbs().maxCoeff());
+        Eigen::RowVectorXd a(2);
+        a << 0.3 * std::sin(k * 0.3), 0.5;
+        RaceEnv::StepResult r = env.Step(a);
+        if (r.terminal || r.truncated) break;
+      }
+    }
+    check(env.Observe().size() == kObservationSize && finite && worst <= 2.0,
+          "observation size 50, finite, |value| <= 2 (largest)", worst);
+    Controls c = ActionToControls(ControlsToAction(Controls{-0.4, 0, 0.7}));
+    check(std::fabs(c.steer + 0.4) < 1e-12 && c.throttle == 0 && std::fabs(c.brake - 0.7) < 1e-12,
+          "action <-> controls round trip (brake)", c.brake);
+
+    // full throttle straight at the wall -> crash in stage 1
+    RaceEnvConfig one = cfg;
+    one.trackPool = 0;
+    RaceEnv crash(one, 1);
+    crash.ResetOn(Track::Standard(), false);
+    const TrackPoint &side = crash.world.track.points[30];
+    crash.world.Place(0, side.pos, std::atan2(side.tangent.y, side.tangent.x) - kPi / 2);
+    Eigen::RowVectorXd full(2);
+    full << 0, 1;
+    RaceEnv::StepResult r;
+    for (int k = 0; k < 400 && !r.terminal; k++) r = crash.Step(full);
+    check(r.terminal && std::string(r.reason) == "crash", "full throttle at the wall ends in a crash (s)", crash.Time());
+    check(r.reward < -5, "crash reward", r.reward);
+
+    // standing on the brake from the grid -> stuck
+    crash.ResetOn(Track::Standard(), false);
+    Eigen::RowVectorXd hold(2);
+    hold << 0, -1;
+    r = RaceEnv::StepResult();
+    for (int k = 0; k < 400 && !r.terminal; k++) r = crash.Step(hold);
+    check(r.terminal && std::string(r.reason) == "stuck" && std::fabs(crash.Time() - 4.05) < 0.11,
+          "holding the brake: stuck after (s)", crash.Time());
+
+    // the bot through the environment (20 Hz decisions, no assists) and its rewards
+    RaceEnv drive(one, 1);
+    drive.cfg.lapsToFinish = 1;
+    drive.cfg.episodeTime = 300;
+    drive.ResetOn(Track::Standard(), false);
+    BotDriver bot;
+    double ret = 0;
+    long steps = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    for (r = RaceEnv::StepResult(); !r.terminal && !r.truncated; steps++) {
+      r = drive.Step(ControlsToAction(bot.Drive(drive.world, 0)));
+      drive.Observe();
+      ret += r.reward;
+    }
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const CarStatus &st = drive.world.status[0];
+    char what[96];
+    snprintf(what, sizeof what, "bot lap at 20 Hz without assists (%s, %.1f s), wall (N s)", r.reason, st.bestLap);
+    check(st.lap >= 1, what, st.wallImpulseTotal);
+    check(ret > 0.1 * drive.world.track.length * 0.9, "return of one lap (about 0.1 / m)", ret);
+    printf("       environment speed: %.0f decisions/s (%.0f x real time)\n", steps / secs, steps * kControlDt / secs);
   }
 
   printf("%s: %d failed check(s)\n", failed ? "FAILED" : "PASSED", failed);
@@ -825,8 +904,23 @@ int RunGui(const GuiOptions &opt)
 int main(int argc, char **argv)
 {
   GuiOptions opt;
+  TrainOptions train;
+  int mode = 0;          // 0 GUI, 1 train, 2 eval, 3 eval bot
+  long count = 0;
+  int laps = 2;
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--check") == 0) return RunChecks();
+    else if (strcmp(argv[i], "--train") == 0 && i + 1 < argc) { mode = 1; train.steps = atol(argv[++i]); }
+    else if (strcmp(argv[i], "--eval") == 0 && i + 1 < argc) { mode = 2; count = atol(argv[++i]); }
+    else if (strcmp(argv[i], "--eval-bot") == 0 && i + 1 < argc) { mode = 3; count = atol(argv[++i]); }
+    else if (strcmp(argv[i], "--laps") == 0 && i + 1 < argc) laps = atoi(argv[++i]);
+    else if (strcmp(argv[i], "--stage") == 0 && i + 1 < argc) train.stage = atoi(argv[++i]);
+    else if (strcmp(argv[i], "--resume") == 0) train.resume = true;
+    else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) train.seed = atol(argv[++i]);
+    else if (strcmp(argv[i], "--hidden") == 0 && i + 1 < argc) train.hidden = atoi(argv[++i]);
+    else if (strcmp(argv[i], "--noise") == 0 && i + 1 < argc) train.noise = atof(argv[++i]);
+    else if (strcmp(argv[i], "--demo") == 0 && i + 1 < argc) train.demoSteps = atol(argv[++i]);
+    else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) train.model = argv[++i];
     else if (strcmp(argv[i], "--track") == 0 && i + 1 < argc) opt.trackSeed = atol(argv[++i]);
     else if (strcmp(argv[i], "--bots") == 0 && i + 1 < argc) opt.bots = atoi(argv[++i]);
     else if (strcmp(argv[i], "--spectate") == 0) opt.spectate = true;
@@ -834,5 +928,8 @@ int main(int argc, char **argv)
     else if (strcmp(argv[i], "--cam") == 0 && i + 1 < argc) opt.shotCam = atoi(argv[++i]);
     else if (strcmp(argv[i], "--shot-time") == 0 && i + 1 < argc) opt.shotTime = atof(argv[++i]);
   }
+  if (mode == 1) return TrainRacer(train);
+  if (mode == 2) return EvalRacer(train, (int)std::max(1L, count), laps);
+  if (mode == 3) { EvalBot((int)std::max(1L, count), laps); return 0; }
   return RunGui(opt);
 }

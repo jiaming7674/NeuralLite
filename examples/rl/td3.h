@@ -52,6 +52,9 @@ namespace RL
     // Uniform-random actions until the buffer holds `warmup` transitions. Turn off when
     // fine-tuning a trained actor: its own (noisy) actions are far more useful data.
     bool randomWarmup = true;
+    // false: Train() only fits the critics (to the current target actor). Use it after
+    // PretrainActor() so the critics learn that policy's values before they steer it.
+    bool actorUpdates = true;
 
     explicit Td3Agent(const Td3Config &config)
       : m_cfg(config), m_buffer(config.bufferCapacity)
@@ -122,6 +125,10 @@ namespace RL
       }
 
       trainSteps++;
+      if (!actorUpdates) {
+        for (int i = 0; i < 2; i++) m_criticTarget[i]->SoftUpdateFrom(*m_critic[i], m_cfg.tau);
+        return;
+      }
       if (trainSteps % m_cfg.policyDelay != 0) return;
 
       // Deterministic policy gradient: maximise Q1(s, actor(s)).
@@ -138,6 +145,26 @@ namespace RL
         m_criticTarget[i]->SoftUpdateFrom(*m_critic[i], m_cfg.tau);
       }
     }
+
+    // Behaviour cloning: fit the actor to demonstration actions (rows of `actions` in
+    // (-1, 1)) by mean squared error; the target actor is synced to it. Returns the loss.
+    double PretrainActor(const Eigen::MatrixXd &states, const Eigen::MatrixXd &actions,
+                         int epochs, double learningRate, int batchSize = 256)
+    {
+      m_actor->Fit(states, actions, epochs, learningRate, batchSize, 0);
+      m_actorTarget->CopyParametersFrom(*m_actor);
+      return m_actor->Evaluate(states, actions);
+    }
+
+    // The first critic's value of an action (for display).
+    double Q(const Eigen::RowVectorXd &state, const Eigen::RowVectorXd &action)
+    {
+      Eigen::MatrixXd sa(1, state.size() + action.size());
+      sa << state, action;
+      return m_critic[0]->PredictBatch(sa)(0, 0);
+    }
+
+    size_t BufferSize() const { return m_buffer.Size(); }
 
     // Writes <prefix>_actor, <prefix>_critic1, <prefix>_critic2.
     void Save(const std::string &prefix)

@@ -77,6 +77,14 @@ namespace Racer
       UpdateStatus(i, true);
     }
 
+    // Put a car anywhere (stopped, fresh status: progress counts from here).
+    void Place(int i, Vec2 position, double heading)
+    {
+      cars[i].Reset(position, heading);
+      status[i] = CarStatus();
+      UpdateStatus(i, true);
+    }
+
     // Put a car back on the centre line where it is, pointing along the track, stopped.
     void Respawn(int i)
     {

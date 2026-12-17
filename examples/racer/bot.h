@@ -59,8 +59,30 @@ namespace Racer
       c.brake = Clamp(-err * 0.25, 0, 1);
       if (c.brake > 0) c.throttle = 0;
       // gentle on the throttle while sliding
-      if (std::fabs(slip) > 0.06) c.throttle = std::min(c.throttle, std::max(0.0, 0.5 - 4 * std::fabs(slip)));
+      // (above walking pace: creeping on full lock the body slip angle is large but harmless)
+      if (v > 5.0 && std::fabs(slip) > 0.06) c.throttle = std::min(c.throttle, std::max(0.0, 0.5 - 4 * std::fabs(slip)));
+      c.throttle = std::min(c.throttle, TractionLimit(car));
       return c;
+    }
+
+    // Throttle the rear tires can take (a driver feeding in the power, not a TCS): the
+    // grip left over from cornering on the rear axle over the drive force at full throttle,
+    // cut further while the rear wheels already spin.
+    static double TractionLimit(const Vehicle &car)
+    {
+      const CarSpec &s = car.spec;
+      Vec2 acc = car.Acceleration();
+      double m = s.mass, L = s.wheelbase;
+      double fzRear = m * (kGravity * s.cgToFront + acc.x * s.cgHeight) / L;
+      double fyRear = m * std::fabs(acc.y) * s.cgToFront / L;
+      double mu = CarSpec::RearTire().mu * 0.5 * (car.surface[RL].mu + car.surface[RR].mu);
+      double budget = 0.9 * mu * std::max(0.0, fzRear);
+      double fxAvail = std::sqrt(std::max(0.0, budget * budget - fyRear * fyRear));
+      double drive = car.EngineTorque(std::max(car.Rpm(), s.engine.idleRpm)) * std::fabs(car.GearRatio()) / s.wheelRadius;
+      double cap = drive > 1 ? fxAvail / drive : 1.0;
+      double spin = 0.5 * (car.GetWheel(RL).tire.slipRatio + car.GetWheel(RR).tire.slipRatio);
+      if (spin > 0.10) cap *= std::max(0.0, 1.0 - (spin - 0.10) / 0.10);
+      return Clamp(cap, 0.15, 1.0);
     }
   };
 }

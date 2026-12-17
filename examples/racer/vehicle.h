@@ -354,6 +354,19 @@ namespace Racer
       for (Wheel &w : m_wheels) w.omega = ContactVelocity(w, vb).x / spec.wheelRadius;
     }
 
+    // Put the gearbox in the gear the automatic would hold at the current wheel speed
+    // (after SetVelocity, so a car placed at speed doesn't start over-revving in first).
+    void SelectGear()
+    {
+      double rearOmega = 0.5 * (m_wheels[RL].omega + m_wheels[RR].omega);
+      double toRpm = rearOmega * spec.finalDrive * 60.0 / (2 * kPi);
+      int n = (int)spec.gears.size();
+      m_gear = 1;
+      while (m_gear < n && toRpm * spec.gears[m_gear - 1] > spec.shiftUpRpm - 700) m_gear++;
+      m_shiftTimer = 0;
+      m_rpm = std::max(spec.engine.idleRpm, toRpm * spec.gears[m_gear - 1]);
+    }
+
     double EngineTorque(double rpm) const
     {
       const auto &c = spec.engine.torqueCurve;
