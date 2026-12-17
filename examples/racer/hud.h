@@ -31,6 +31,98 @@ namespace Racer
 
   namespace Ui
   {
+    // ---- fonts: a TrueType face rasterised at every size actually used, drawn 1:1 ----
+    // raylib's built-in font is a 10 px bitmap; scaled to 14-18 px its strokes come out
+    // uneven. Falls back to it when the system fonts are missing (non-Windows).
+    inline const char *FontPath(bool bold)
+    {
+      static const char *regular[] = {"C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/arial.ttf",
+                                      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"};
+      static const char *heavy[] = {"C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/arialbd.ttf",
+                                    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"};
+      for (const char *f : bold ? heavy : regular)
+        if (FileExists(f)) return f;
+      return nullptr;
+    }
+
+    struct FontCache
+    {
+      std::vector<std::pair<int, Font>> fonts;   // key: size * 2 + bold
+    };
+    inline FontCache &Fonts() { static FontCache c; return c; }
+
+    inline const Font &GetUiFont(int size, bool bold)
+    {
+      int key = size * 2 + (bold ? 1 : 0);
+      for (auto &f : Fonts().fonts)
+        if (f.first == key) return f.second;
+      Font font = GetFontDefault();
+      if (const char *path = FontPath(bold)) {
+        Font loaded = LoadFontEx(path, size, nullptr, 0);
+        if (loaded.texture.id != 0) {
+          SetTextureFilter(loaded.texture, TEXTURE_FILTER_BILINEAR);
+          font = loaded;
+        }
+      }
+      Fonts().fonts.emplace_back(key, font);
+      return Fonts().fonts.back().second;
+    }
+
+    // Free the fonts (before CloseWindow).
+    inline void UnloadUiFonts()
+    {
+      for (auto &f : Fonts().fonts)
+        if (f.second.texture.id != GetFontDefault().texture.id) UnloadFont(f.second);
+      Fonts().fonts.clear();
+    }
+
+    // UI scale: panels are laid out in logical pixels (a 1440 x 900 design) and drawn
+    // inside a Camera2D zoomed by this factor. Fonts are rasterised at the scaled pixel
+    // size, so text stays sharp at any scale.
+    inline float &UiScaleRef() { static float s = 1.0f; return s; }
+    inline float UiScale() { return UiScaleRef(); }
+    inline void SetUiScale(float s)
+    {
+      if (std::fabs(s - UiScaleRef()) < 1e-4f) return;
+      UiScaleRef() = s;
+      UnloadUiFonts();   // re-rasterised on demand at the new size
+    }
+
+    // Segoe UI is narrower than the bitmap font the layout was sized for: small text
+    // is drawn 2 px larger so it stays readable.
+    inline int UiSize(int size) { return size <= 18 ? size + 2 : size; }
+
+    inline const Font &ScaledFont(int logicalSize, bool bold)
+    {
+      int px = std::max(6, (int)std::lround(logicalSize * UiScale()));
+      return GetUiFont(px, bold);
+    }
+
+    inline void DrawT(const char *text, float x, float y, int size, Color c, bool bold = false)
+    {
+      bold = bold || size >= 22;
+      size = UiSize(size);
+      const Font &f = ScaledFont(size, bold);
+      float s = UiScale();   // snap to whole screen pixels
+      Vector2 pos{std::round(x * s) / s, std::round((y - 1) * s) / s};
+      DrawTextEx(f, text, pos, (float)size, 0.0f, c);
+    }
+
+    inline int Measure(const char *text, int size, bool bold = false)
+    {
+      bold = bold || size >= 22;
+      size = UiSize(size);
+      const Font &f = ScaledFont(size, bold);
+      return (int)std::ceil(MeasureTextEx(f, text, (float)size, 0.0f).x);
+    }
+
+    // Scissor rectangle given in logical (scaled) coordinates.
+    inline void BeginScissorLogical(Rectangle r)
+    {
+      float s = UiScale();
+      BeginScissorMode((int)(r.x * s), (int)(r.y * s), (int)(r.width * s), (int)(r.height * s));
+    }
+
     const Color kBg{12, 16, 22, 200}, kEdge{255, 255, 255, 40}, kTitle{255, 214, 102, 255};
     const Color kText{235, 238, 242, 255}, kDim{150, 158, 170, 255};
     const Color kGas{70, 210, 110, 255}, kBrake{235, 70, 70, 255}, kSteer{255, 214, 102, 255};
@@ -39,12 +131,12 @@ namespace Racer
     {
       DrawRectangleRounded(r, 0.04f, 6, kBg);
       DrawRectangleRoundedLinesEx(r, 0.04f, 6, 1.0f, kEdge);
-      if (title) DrawText(title, (int)r.x + 10, (int)r.y + 7, 14, kTitle);
+      if (title) DrawT(title, r.x + 10, r.y + 6, 15, kTitle, true);
     }
 
     inline void Text(const char *t, float x, float y, int size = 16, Color c = kText)
     {
-      DrawText(t, (int)x, (int)y, size, c);
+      Ui::DrawT(t, (int)x, (int)y, size, c);
     }
 
     inline void Bar(float x, float y, float w, float h, double v, Color c, const char *label)
@@ -53,11 +145,11 @@ namespace Racer
       int fill = (int)(h * Clamp(v, 0, 1));
       DrawRectangle((int)x, (int)(y + h - fill), (int)w, fill, c);
       DrawRectangleLines((int)x, (int)y, (int)w, (int)h, kEdge);
-      int tw = MeasureText(label, 14);
-      DrawText(label, (int)(x + w / 2 - tw / 2), (int)(y + h + 4), 14, kDim);
+      int tw = Ui::Measure(label, 14);
+      Ui::DrawT(label, (int)(x + w / 2 - tw / 2), (int)(y + h + 4), 14, kDim);
       const char *pct = TextFormat("%d", (int)std::round(100 * Clamp(v, 0, 1)));
-      tw = MeasureText(pct, 14);
-      DrawText(pct, (int)(x + w / 2 - tw / 2), (int)(y - 16), 14, kText);
+      tw = Ui::Measure(pct, 14);
+      Ui::DrawT(pct, (int)(x + w / 2 - tw / 2), (int)(y - 16), 14, kText);
     }
 
     inline Color Lerp(Color a, Color b, float t)
@@ -229,16 +321,16 @@ namespace Racer
       float a = (a0 + sweep * k / 8.0f) * DEG2RAD;
       DrawLineEx(Vector2{c.x + 56 * cosf(a), c.y + 56 * sinf(a)}, Vector2{c.x + 72 * cosf(a), c.y + 72 * sinf(a)}, 2, kText);
       const char *n = TextFormat("%d", k);
-      DrawText(n, (int)(c.x + 46 * cosf(a) - 3), (int)(c.y + 46 * sinf(a) - 5), 10, kDim);
+      Ui::DrawT(n, (int)(c.x + 46 * cosf(a) - 3), (int)(c.y + 46 * sinf(a) - 5), 10, kDim);
     }
     const char *spd = TextFormat("%d", (int)std::round(std::fabs(car.ForwardSpeed()) * 3.6));
-    int tw = MeasureText(spd, 34);
-    DrawText(spd, (int)(c.x - tw / 2), (int)(c.y - 22), 34, kText);
-    DrawText("km/h", (int)c.x - 15, (int)c.y + 12, 12, kDim);
+    int tw = Ui::Measure(spd, 34);
+    Ui::DrawT(spd, (int)(c.x - tw / 2), (int)(c.y - 22), 34, kText);
+    Ui::DrawT("km/h", (int)c.x - 15, (int)c.y + 12, 12, kDim);
     const char *gear = car.Gear() < 0 ? "R" : TextFormat("%d", car.Gear());
-    tw = MeasureText(gear, 28);
-    DrawText(gear, (int)(c.x - tw / 2), (int)(c.y + 34), 28, car.Shifting() ? kDim : kTitle);
-    DrawText(TextFormat("%4.0f rpm", car.Rpm()), (int)c.x - 30, (int)c.y + 72, 12, kDim);
+    tw = Ui::Measure(gear, 28);
+    Ui::DrawT(gear, (int)(c.x - tw / 2), (int)(c.y + 34), 28, car.Shifting() ? kDim : kTitle);
+    Ui::DrawT(TextFormat("%4.0f rpm", car.Rpm()), (int)c.x - 30, (int)c.y + 72, 12, kDim);
 
     // steering wheel
     Vector2 sw{r.x + 245, r.y + 100};
@@ -250,9 +342,9 @@ namespace Racer
     }
     DrawCircleV(sw, 10, Color{60, 64, 70, 255});
     const char *deg = TextFormat("%+.0f deg", car.SteeringWheelDegrees());
-    tw = MeasureText(deg, 16);
-    DrawText(deg, (int)(sw.x - tw / 2), (int)(sw.y + 60), 16, kText);
-    DrawText(TextFormat("wheels %+.1f", car.SteerAngle() * 180 / kPi), (int)sw.x - 38, (int)sw.y + 78, 12, kDim);
+    tw = Ui::Measure(deg, 16);
+    Ui::DrawT(deg, (int)(sw.x - tw / 2), (int)(sw.y + 60), 16, kText);
+    Ui::DrawT(TextFormat("wheels %+.1f", car.SteerAngle() * 180 / kPi), (int)sw.x - 38, (int)sw.y + 78, 12, kDim);
 
     // pedals
     const Controls &a = car.Applied();
@@ -279,11 +371,11 @@ namespace Racer
         line(p.speed, q.speed, 0, 80, Color{120, 180, 255, 200});
       }
     }
-    DrawText("steer", (int)h.x + 4, (int)h.y + 2, 10, kSteer);
-    DrawText("gas", (int)h.x + 40, (int)h.y + 2, 10, kGas);
-    DrawText("brake", (int)h.x + 66, (int)h.y + 2, 10, kBrake);
-    DrawText("speed", (int)h.x + 104, (int)h.y + 2, 10, Color{120, 180, 255, 255});
-    DrawText("10 s", (int)(h.x + h.width - 24), (int)h.y + 2, 10, kDim);
+    Ui::DrawT("steer", (int)h.x + 4, (int)h.y + 2, 10, kSteer);
+    Ui::DrawT("gas", (int)h.x + 40, (int)h.y + 2, 10, kGas);
+    Ui::DrawT("brake", (int)h.x + 66, (int)h.y + 2, 10, kBrake);
+    Ui::DrawT("speed", (int)h.x + 104, (int)h.y + 2, 10, Color{120, 180, 255, 255});
+    Ui::DrawT("10 s", (int)(h.x + h.width - 24), (int)h.y + 2, 10, kDim);
   }
 
   inline void DrawTirePanel(Rectangle r, const Vehicle &car, const CarStatus &st, const Telemetry &tel)
@@ -320,10 +412,10 @@ namespace Racer
       bool left = w.pos.y > 0;
       float tx = left ? p.x - R - 92 : p.x + R + 8;
       float ty = p.y - 24;
-      DrawText(names[i], (int)tx, (int)ty, 14, kTitle);
-      DrawText(TextFormat("%4.0f N %s", w.load, st.wheelSurface[i] == Surface::Grass ? "grass" : ""), (int)tx, (int)ty + 15, 12, kText);
-      DrawText(TextFormat("a %+5.1f deg", w.tire.slipAngle * 180 / kPi), (int)tx, (int)ty + 29, 12, kDim);
-      DrawText(TextFormat("k %+5.2f", w.tire.slipRatio), (int)tx, (int)ty + 43, 12, std::fabs(w.tire.slipRatio) > 0.2 ? ORANGE : kDim);
+      Ui::DrawT(names[i], (int)tx, (int)ty, 14, kTitle);
+      Ui::DrawT(TextFormat("%4.0f N %s", w.load, st.wheelSurface[i] == Surface::Grass ? "grass" : ""), (int)tx, (int)ty + 15, 12, kText);
+      Ui::DrawT(TextFormat("a %+5.1f deg", w.tire.slipAngle * 180 / kPi), (int)tx, (int)ty + 29, 12, kDim);
+      Ui::DrawT(TextFormat("k %+5.2f", w.tire.slipRatio), (int)tx, (int)ty + 43, 12, std::fabs(w.tire.slipRatio) > 0.2 ? ORANGE : kDim);
     }
 
     // g-g diagram: acceleration in the car frame (forward up, left to the left)
@@ -334,7 +426,7 @@ namespace Racer
     DrawCircleLinesV(g, G * 0.5f, Color{255, 255, 255, 40});
     DrawLine((int)(g.x - G * 1.2f), (int)g.y, (int)(g.x + G * 1.2f), (int)g.y, Color{255, 255, 255, 40});
     DrawLine((int)g.x, (int)(g.y - G * 1.2f), (int)g.x, (int)(g.y + G * 1.2f), Color{255, 255, 255, 40});
-    DrawText("1 g", (int)(g.x + G * 0.72f), (int)(g.y - G * 0.72f), 10, kDim);
+    Ui::DrawT("1 g", (int)(g.x + G * 0.72f), (int)(g.y - G * 0.72f), 10, kDim);
     size_t n = tel.samples.size();
     for (size_t i = n > 90 ? n - 90 : 0; i + 1 < n; i++) {
       const auto &a = tel.samples[i], &b = tel.samples[i + 1];
@@ -345,10 +437,10 @@ namespace Racer
     Vec2 acc = car.Acceleration();
     Vector2 now{g.x - (float)(acc.y / kGravity) * G, g.y - (float)(acc.x / kGravity) * G};
     DrawCircleV(now, 6, kTitle);
-    DrawText(TextFormat("%.2f g", acc.Length() / kGravity), (int)g.x - 20, (int)(g.y + G * 1.2f + 6), 14, kText);
+    Ui::DrawT(TextFormat("%.2f g", acc.Length() / kGravity), (int)g.x - 20, (int)(g.y + G * 1.2f + 6), 14, kText);
 
     float y = r.y + r.height - 26;
-    DrawText(TextFormat("body slip %+5.1f deg    yaw %+5.1f deg/s", car.BodySlip() * 180 / kPi, car.YawRate() * 180 / kPi),
+    Ui::DrawT(TextFormat("body slip %+5.1f deg    yaw %+5.1f deg/s", car.BodySlip() * 180 / kPi, car.YawRate() * 180 / kPi),
              (int)r.x + 12, (int)y, 14, std::fabs(car.BodySlip()) > 0.1 ? ORANGE : kText);
   }
 
@@ -373,7 +465,7 @@ namespace Racer
     DrawCircleLinesV(o, radius * (float)std::sqrt(10.0 / cfg.range), Color{255, 255, 255, 30});
     DrawCircleLinesV(o, radius * (float)std::sqrt(40.0 / cfg.range), Color{255, 255, 255, 30});
     DrawCircleLinesV(o, radius, Color{255, 255, 255, 30});
-    BeginScissorMode((int)v.x, (int)v.y, (int)v.width, (int)v.height);
+    BeginScissorLogical(v);
     for (size_t i = 0; i < sr.distance.size(); i++) {
       double a = sr.angle[i], d = sr.distance[i];
       Vector2 e = toScreen(Vec2(std::cos(a) * d, std::sin(a) * d));
@@ -393,7 +485,7 @@ namespace Racer
     }
     EndScissorMode();
     DrawRectangle((int)o.x - 4, (int)o.y - 8, 8, 16, Color{255, 214, 102, 255});
-    DrawText(TextFormat("rings 10 / 40 / %.0f m (sqrt scale)", cfg.range), (int)v.x + 4, (int)v.y + 4, 10, kDim);
+    Ui::DrawT(TextFormat("rings 10 / 40 / %.0f m (sqrt scale)", cfg.range), (int)v.x + 4, (int)v.y + 4, 10, kDim);
 
     // ray distances as bars, left to right
     float y = v.y + v.height + 8;
@@ -409,14 +501,14 @@ namespace Racer
       Color c = sr.hit[i] == RayHit::Car ? Color{255, 80, 80, 255} : Color{255, 160, 60, 255};
       DrawRectangle((int)(r.x + 10 + k * bw), (int)(y + 36 - hgt), (int)bw - 2, (int)hgt, c);
     }
-    DrawText("closeness per ray (left .. right)", (int)r.x + 10, (int)y + 38, 10, kDim);
+    Ui::DrawT("closeness per ray (left .. right)", (int)r.x + 10, (int)y + 38, 10, kDim);
     y += 54;
 
     if (!ai.attached) {
-      DrawText("no AI driver on this car", (int)r.x + 10, (int)y, 14, kDim);
+      Ui::DrawT("no AI driver on this car", (int)r.x + 10, (int)y, 14, kDim);
       return;
     }
-    DrawText(TextFormat("%s   Q %+.2f", ai.name.c_str(), ai.q), (int)r.x + 10, (int)y, 14, kText);
+    Ui::DrawT(TextFormat("%s   Q %+.2f", ai.name.c_str(), ai.q), (int)r.x + 10, (int)y, 14, kText);
     y += 18;
     // observation strip
     size_t m = ai.observation.size();
@@ -429,7 +521,7 @@ namespace Racer
     }
     y += 34;
     for (const auto &term : ai.reward) {
-      DrawText(TextFormat("%-10s %+7.3f", term.first.c_str(), term.second), (int)r.x + 10, (int)y, 12,
+      Ui::DrawT(TextFormat("%-10s %+7.3f", term.first.c_str(), term.second), (int)r.x + 10, (int)y, 12,
                term.second < 0 ? Color{255, 140, 120, 255} : kText);
       y += 14;
       if (y > r.y + r.height - 14) break;

@@ -1,5 +1,6 @@
 #include <raylib.h>
 #include <rlgl.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -531,6 +532,19 @@ int RunGui(const GuiOptions &opt)
   SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE);
   InitWindow(1440, 900, "Racer");
   SetTargetFPS(60);
+  {
+    // The layout is designed for 1440 x 900 logical pixels: on a scaled display (e.g.
+    // 150%) open the window that much larger, as far as the monitor allows.
+    float dpi = std::max(1.0f, GetWindowScaleDPI().x);
+    int mon = GetCurrentMonitor();
+    float mw = (float)GetMonitorWidth(mon), mh = (float)GetMonitorHeight(mon);
+    float w = 1440 * dpi, h = 900 * dpi;
+    float fit = std::min({1.0f, 0.92f * mw / w, 0.85f * mh / h});
+    if (fit * dpi > 1.0f && mw > 0 && mh > 0) {
+      SetWindowSize((int)(w * fit), (int)(h * fit));
+      SetWindowPosition((int)(mw - w * fit) / 2, (int)(mh - h * fit) / 2);
+    }
+  }
   rlSetClipPlanes(0.3, 6000.0);
 
   Track track = opt.trackSeed < 0 ? Track::Standard() : Track::Random((uint32_t)opt.trackSeed);
@@ -577,7 +591,9 @@ int RunGui(const GuiOptions &opt)
   Trails trails;
   SensorConfig sensorCfg;
   AiInfo noAi;
-  RenderTexture2D pipTex = LoadRenderTexture(400, 225);
+  RenderTexture2D pipTex{};   // sized to the UI scale below
+  bool uiAuto = true;
+  float uiManual = 1.0f;
 
   KeyboardDriver keyboard;
   CameraRig rig, pipRig;
@@ -620,7 +636,11 @@ int RunGui(const GuiOptions &opt)
     if (IsKeyPressed(KEY_HOME)) rig.ShowWholeTrack(world.track);
     if (IsKeyPressed(KEY_P)) paused = !paused;
     if (IsKeyPressed(KEY_H) || IsKeyPressed(KEY_F1)) help = !help;
-    if (IsKeyPressed(KEY_ZERO)) show.hud = !show.hud;
+    bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+    if (ctrl && IsKeyPressed(KEY_EQUAL)) { uiManual = std::min(3.0f, Ui::UiScale() * 1.1f); uiAuto = false; }
+    if (ctrl && IsKeyPressed(KEY_MINUS)) { uiManual = std::max(0.5f, Ui::UiScale() / 1.1f); uiAuto = false; }
+    if (ctrl && IsKeyPressed(KEY_ZERO)) uiAuto = true;
+    if (!ctrl && IsKeyPressed(KEY_ZERO)) show.hud = !show.hud;
     if (IsKeyPressed(KEY_ONE)) show.race = !show.race;
     if (IsKeyPressed(KEY_TWO)) show.driver = !show.driver;
     if (IsKeyPressed(KEY_THREE)) show.tires = !show.tires;
@@ -638,8 +658,8 @@ int RunGui(const GuiOptions &opt)
       if (IsKeyPressed(KEY_B)) pc.absAssist = !pc.absAssist;
       if (IsKeyPressed(KEY_LEFT_BRACKET)) pc.spec.cgToFront = std::min(pc.spec.cgToFront + 0.05, pc.spec.wheelbase - 0.6);
       if (IsKeyPressed(KEY_RIGHT_BRACKET)) pc.spec.cgToFront = std::max(pc.spec.cgToFront - 0.05, 0.6);
-      if (IsKeyPressed(KEY_MINUS)) pc.spec.cgHeight = std::max(pc.spec.cgHeight - 0.05, 0.25);
-      if (IsKeyPressed(KEY_EQUAL)) pc.spec.cgHeight = std::min(pc.spec.cgHeight + 0.05, 1.0);
+      if (!ctrl && IsKeyPressed(KEY_MINUS)) pc.spec.cgHeight = std::max(pc.spec.cgHeight - 0.05, 0.25);
+      if (!ctrl && IsKeyPressed(KEY_EQUAL)) pc.spec.cgHeight = std::min(pc.spec.cgHeight + 0.05, 1.0);
       pc.UpdateGeometry();
     }
     if ((rig.mode == CamMode::God || rig.mode == CamMode::Top) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
@@ -695,6 +715,16 @@ int RunGui(const GuiOptions &opt)
     rig.Update(world, selected, frame, true);
     SensorReading sensors = ReadSensors(world, selected, sensorCfg);
 
+    // UI scale: fit the 1440 x 900 layout to the window (or the Ctrl +/- choice)
+    float ui = uiAuto ? std::clamp(std::min(GetScreenWidth() / 1440.0f, GetScreenHeight() / 900.0f), 0.6f, 3.0f)
+                      : uiManual;
+    Ui::SetUiScale(ui);
+    int pipW = (int)std::lround(400 * ui), pipH = (int)std::lround(225 * ui);
+    if (pipTex.texture.width != pipW || pipTex.texture.height != pipH) {
+      if (pipTex.id) UnloadRenderTexture(pipTex);
+      pipTex = LoadRenderTexture(pipW, pipH);
+    }
+
     // picture-in-picture: chase view of the selected car, or a close top view in chase mode
     bool pip = show.hud && show.pip;
     if (pip) {
@@ -711,12 +741,15 @@ int RunGui(const GuiOptions &opt)
     std::vector<int> order = world.Standings();
     std::vector<int> place(world.cars.size());
     for (size_t k = 0; k < order.size(); k++) place[order[k]] = (int)k + 1;
-    int sw = GetScreenWidth(), sh = GetScreenHeight();
+    int sw = (int)(GetScreenWidth() / ui), sh = (int)(GetScreenHeight() / ui);   // logical size
 
     BeginDrawing();
     ClearBackground(scene.horizon);
     scene.DrawSky();
     drawWorld(rig.cam, rig.mode == CamMode::Top, rig.mode != CamMode::Chase, show.rays ? &sensors : nullptr);
+    Camera2D hudCam{};
+    hudCam.zoom = ui;
+    BeginMode2D(hudCam);
 
     // name tags
     for (size_t i = 0; i < world.cars.size(); i++) {
@@ -727,11 +760,12 @@ int RunGui(const GuiOptions &opt)
         if (Vector3DotProduct(toCar, view) <= 0) continue;   // behind the camera
       }
       Vector2 sp = GetWorldToScreen(head, rig.cam);
+      sp = Vector2{sp.x / ui, sp.y / ui};
       const char *tag = TextFormat("%d %s", place[i], names[i].c_str());
-      int tw = MeasureText(tag, 16);
+      int tw = Ui::Measure(tag, 16);
       Color bg = (int)i == selected ? Color{255, 210, 60, 220} : Color{0, 0, 0, 150};
       DrawRectangle((int)sp.x - tw / 2 - 4, (int)sp.y - 20, tw + 8, 20, bg);
-      DrawText(tag, (int)sp.x - tw / 2, (int)sp.y - 18, 16, (int)i == selected ? BLACK : RAYWHITE);
+      Ui::DrawT(tag, (int)sp.x - tw / 2, (int)sp.y - 18, 16, (int)i == selected ? BLACK : RAYWHITE);
     }
 
     if (show.hud) {
@@ -741,8 +775,8 @@ int RunGui(const GuiOptions &opt)
       if (pip) {
         Rectangle dst{(float)sw - 760, 10, 400, 225};
         DrawRectangle((int)dst.x - 3, (int)dst.y - 3, (int)dst.width + 6, (int)dst.height + 6, Color{12, 16, 22, 200});
-        DrawTexturePro(pipTex.texture, Rectangle{0, 0, 400, -225}, dst, Vector2{0, 0}, 0, WHITE);
-        DrawText(TextFormat("%s  %s", names[selected].c_str(), CamModeName(pipRig.mode)), (int)dst.x + 6,
+        DrawTexturePro(pipTex.texture, Rectangle{0, 0, (float)pipW, (float)-pipH}, dst, Vector2{0, 0}, 0, WHITE);
+        Ui::DrawT(TextFormat("%s  %s", names[selected].c_str(), CamModeName(pipRig.mode)), (int)dst.x + 6,
                  (int)(dst.y + dst.height - 18), 14, RAYWHITE);
       }
       if (show.sensors) DrawSensorPanel(Rectangle{(float)sw - 340, standH + 20, 330, SensorPanelHeight(noAi)}, sensors, sensorCfg, noAi);
@@ -750,7 +784,7 @@ int RunGui(const GuiOptions &opt)
       if (show.tires) DrawTirePanel(Rectangle{(float)sw - 530, (float)sh - 310, 520, 300}, world.cars[selected],
                                     world.status[selected], telemetry);
     }
-    if (paused) DrawText("PAUSED", sw / 2 - 60, 20, 30, RED);
+    if (paused) Ui::DrawT("PAUSED", sw / 2 - 60, 20, 30, RED);
     if (help) {
       const char *lines[] = {
         "DRIVE    arrows (hold Down at a stop to reverse)   Shift fine control   R back on track",
@@ -759,17 +793,19 @@ int RunGui(const GuiOptions &opt)
         "         god view: right-drag orbit, wheel zoom, WASD / middle-drag pan",
         "PANELS   0 all   1 race   2 driver   3 tires   4 AI view   5 picture-in-picture",
         "         6 speed trails   7 sensor rays in 3D        P pause   H help",
+        "UI SIZE  Ctrl + =  larger   Ctrl + -  smaller   Ctrl + 0  fit to window",
       };
-      int n = 6, bw = 860, bh = 28 * n + 50;
+      int n = 7, bw = 860, bh = 28 * n + 50;
       Rectangle r{(float)(sw - bw) / 2, (float)(sh - bh) / 2, (float)bw, (float)bh};
       Ui::Box(r, "KEYS");
-      for (int k = 0; k < n; k++) DrawText(lines[k], (int)r.x + 20, (int)r.y + 36 + 28 * k, 18, RAYWHITE);
+      for (int k = 0; k < n; k++) Ui::DrawT(lines[k], (int)r.x + 20, (int)r.y + 36 + 28 * k, 18, RAYWHITE);
     }
     else {
       const char *hint = "H: keys";
-      DrawText(hint, sw / 2 - MeasureText(hint, 16) / 2, sh - 22, 16, Color{255, 255, 255, 160});
+      Ui::DrawT(hint, sw / 2 - Ui::Measure(hint, 16) / 2, sh - 22, 16, Color{255, 255, 255, 160});
     }
-    DrawFPS(sw / 2 + 60, sh - 22);
+    Ui::DrawT(TextFormat("%d FPS   UI %.0f%%", GetFPS(), ui * 100), sw / 2 + 60, sh - 22, 16, Color{120, 220, 120, 200});
+    EndMode2D();
     EndDrawing();
     if (!opt.shot.empty() && world.time >= opt.shotTime) {
       TakeScreenshot(opt.shot.c_str());
@@ -777,7 +813,8 @@ int RunGui(const GuiOptions &opt)
     }
   }
 
-  UnloadRenderTexture(pipTex);
+  Ui::UnloadUiFonts();
+  if (pipTex.id) UnloadRenderTexture(pipTex);
   fx.Unload();
   for (CarModel &m : models) m.Unload();
   scene.Unload();
