@@ -205,9 +205,10 @@ int RunChecks()
       Vehicle car(spec);
       car.SetVelocity(Vec2(12, 0), 0);
       double maxSlip = 0;
+      double steer = 0.182 / spec.maxSteer;
       for (int i = 0; i < 240 * 10; i++) {
         bool floor = car.Time() > 6;
-        Controls c = floor ? Controls{0.35, 0.8, 0} : Cruise(car, 12, 0.35);
+        Controls c = floor ? Controls{steer, 0.8, 0} : Cruise(car, 12, steer);
         car.Step(dt, c);
         if (floor && car.Time() < 7.5) maxSlip = std::max(maxSlip, std::fabs(car.BodySlip()));
       }
@@ -523,6 +524,56 @@ int RunChecks()
     check(st.lap >= 1, what, st.wallImpulseTotal);
     check(ret > 0.1 * drive.world.track.length * 0.9, "return of one lap (about 0.1 / m)", ret);
     printf("       environment speed: %.0f decisions/s (%.0f x real time)\n", steps / secs, steps * kControlDt / secs);
+
+    // recovery and mid-drift random starts stay inside the walls and cover both modes
+    {
+      RaceEnvConfig rcfg = cfg;
+      rcfg.stage = 2;
+      RaceEnv renv(rcfg, 17);
+      bool allInside = true;
+      int recoveryStarts = 0, driftStarts = 0;
+      for (int e = 0; e < 120; e++) {
+        renv.Reset();
+        const CarStatus &rst = renv.world.status[0];
+        const Vehicle &rcar = renv.world.cars[0];
+        if (std::fabs(rst.lateral) >= renv.world.track.wallOffset - 1.5) allInside = false;
+        if (rcar.Speed() < 3.5 && std::fabs(rst.headingError) >= 0.35) recoveryStarts++;
+        if (rcar.Speed() >= 10.0 && std::fabs(rcar.BodySlip()) >= 0.20) driftStarts++;
+      }
+      check(allInside && recoveryStarts > 0 && driftStarts > 0,
+            "random starts inside walls with recovery & drift modes", recoveryStarts + driftStarts);
+    }
+
+    // drift reward: positive in a corner with matching slip, zero on a straight or reversed slip
+    {
+      RaceEnvConfig dcfg = one;
+      dcfg.stage = 2;
+      RaceEnv denv(dcfg, 3);
+      denv.ResetOn(Track::Standard(), false);
+      const Track &tr = denv.world.track;
+      int cornerIdx = -1, straightIdx = -1;
+      for (int i = 0; i < (int)tr.points.size(); i++) {
+        double k = std::fabs(tr.At(i).curvature);
+        if (cornerIdx < 0 && k >= 0.02) cornerIdx = i;
+        if (straightIdx < 0 && k < 1e-4 && std::fabs(tr.At(i + 6).curvature) < 1e-4) straightIdx = i;
+      }
+      const TrackPoint &cp = tr.At(cornerIdx);
+      double vdir = std::atan2(cp.tangent.y, cp.tangent.x);
+      double dir = cp.curvature >= 0 ? 1.0 : -1.0;
+      denv.world.Place(0, cp.pos, vdir + dir * 0.40);
+      denv.world.cars[0].SetVelocity(Rotate(Vec2(1, 0), vdir) * 18.0, 0.0);
+      double qCorner = DriftQuality(denv.world.cars[0], denv.world.status[0], tr, denv.cfg);
+      denv.world.Place(0, cp.pos, vdir - dir * 0.40);
+      denv.world.cars[0].SetVelocity(Rotate(Vec2(1, 0), vdir) * 18.0, 0.0);
+      double qWrong = DriftQuality(denv.world.cars[0], denv.world.status[0], tr, denv.cfg);
+      const TrackPoint &sp = tr.At(straightIdx);
+      double sdir = std::atan2(sp.tangent.y, sp.tangent.x);
+      denv.world.Place(0, sp.pos, sdir + 0.40);
+      denv.world.cars[0].SetVelocity(Rotate(Vec2(1, 0), sdir) * 18.0, 0.0);
+      double qStraight = DriftQuality(denv.world.cars[0], denv.world.status[0], tr, denv.cfg);
+      check(qCorner > 0.9 && qWrong == 0.0 && qStraight == 0.0,
+            "drift quality: corner > 0.9, wrong-way & straight == 0", qCorner);
+    }
   }
 
   printf("%s: %d failed check(s)\n", failed ? "FAILED" : "PASSED", failed);

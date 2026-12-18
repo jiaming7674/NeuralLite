@@ -47,7 +47,7 @@ namespace Racer
     double cgHeight = 0.50;       // m
     double trackFront = 1.55, trackRear = 1.55;
     double yawInertiaScale = 1.0; // Iz = scale * mass * a * b
-    double frontRollShare = 0.60; // share of lateral load transfer taken by the front axle
+    double frontRollShare = 0.56; // share of lateral load transfer taken by the front axle (drift-balanced)
     double transferLag = 0.08;    // s, suspension lag of the load transfer (low-pass)
 
     double overhangFront = 0.85;  // body beyond the front axle (m)
@@ -56,8 +56,8 @@ namespace Racer
 
     double wheelRadius = 0.32;
     double wheelInertia = 1.2;    // kg m^2 per wheel (wheel, tire, brake disc, half shaft)
-    double maxSteer = 0.52;       // rad of road-wheel angle at full lock (~30 deg)
-    double steerRate = 1.05;      // rad/s of road-wheel angle (steering rack speed)
+    double maxSteer = 0.72;       // rad of road-wheel angle at full lock (~41 deg, drift angle lock)
+    double steerRate = 2.6;       // rad/s of road-wheel angle (fast rack for counter-steering)
     double steeringRatio = 15.0;  // steering-wheel angle / road-wheel angle (display only)
 
     double dragArea = 0.64;       // Cd * A (m^2)
@@ -74,16 +74,15 @@ namespace Racer
     double shiftTime = 0.15;      // s without drive torque while changing gear
 
     double maxBrakeTorque = 5000; // Nm, all four wheels together
-    double brakeBias = 0.65;      // front share
-    double lsdCoupling = 60;      // Nm per rad/s of left-right wheel speed difference
-    double lsdMaxTorque = 600;    // Nm, most torque the diff can move across
+    double brakeBias = 0.63;      // front share (slightly rear-shifted for trail-braking initiation)
+    double lsdCoupling = 100;     // Nm per rad/s of left-right wheel speed difference (drift LSD)
+    double lsdMaxTorque = 850;    // Nm, most torque the diff can move across
 
-    // Wider, stiffer rear tires (as on most rear-drive sports cars) keep the car stable
-    // at the limit (it understeers); with identical tires it is neutral and spins under
-    // braking at speed.
+    // Drift-balanced sports car tires: stable at steady speed (mild understeer on a skidpad),
+    // yet easy to kick into controllable power oversteer under throttle or trail braking.
     TireParams tireFront = FrontTire(), tireRear = RearTire();
     static TireParams FrontTire() { TireParams t; t.mu = 1.03; t.slipAnglePeak = 0.14; return t; }
-    static TireParams RearTire() { TireParams t; t.mu = 1.08; t.slipAnglePeak = 0.11; return t; }
+    static TireParams RearTire() { TireParams t; t.mu = 1.08; t.slipAnglePeak = 0.12; return t; }
 
     double CgToRear() const { return wheelbase - cgToFront; }
     // Collision box in the body frame (relative to the centre of gravity).

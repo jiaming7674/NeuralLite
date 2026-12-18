@@ -55,7 +55,7 @@ namespace Racer
   // to the rack (Vehicle::Step limits the road-wheel rate).
   struct PedalRamp
   {
-    double throttleUp = 5.0, throttleDown = 10.0, brakeUp = 8.0, brakeDown = 10.0;   // per second
+    double throttleUp = 8.0, throttleDown = 10.0, brakeUp = 8.0, brakeDown = 10.0;   // per second
     Controls out;
 
     void Reset() { out = Controls(); }
@@ -129,9 +129,21 @@ namespace Racer
     double progressScale = 0.1;    // reward per metre along the track
     double wallScale = 1e-3;       // penalty per N s of wall impulse
     double grassPenalty = 0.05;    // per decision, all four wheels on grass
-    double steerJerk = 0.02;       // per unit change of the steering action
+    double steerJerk = 0.004;      // per unit change of the steering action (relaxed for counter-steering)
+    double slowPenalty = 0.05;     // per decision when speed < 1 m/s (discourages parking)
+    double stuckPenalty = 8.0;     // terminal penalty when stuck
     double stuckTime = 4.0;        // s without 2 m of new progress
     double wrongWayTime = 1.5;     // s driving backwards along the track
+
+    // Drift reward (active in stage >= 2 unless driftScale is set explicitly):
+    // rewards controlled body slip in corners, scaled by forward progress along the track.
+    double driftScale = -1.0;      // < 0: auto (0.0 in stage 1, 0.20 in stage >= 2)
+    double driftMinSpeed = 10.0;   // m/s
+    double driftMinCurvature = 0.008;   // 1/m (corner radius < 125 m; blocks straight-line weaving)
+    double driftSlipMin = 0.15;    // rad (~8.5 deg)
+    double driftSlipOptLo = 0.25;  // rad (~14 deg)
+    double driftSlipOptHi = 0.60;  // rad (~34 deg)
+    double driftSlipMax = 0.85;    // rad (~49 deg, fades to 0 before spin)
 
     // derived from the stage unless set (> 0)
     double crashImpulse = 0;       // N s of wall impulse within one decision that ends the episode
@@ -139,7 +151,30 @@ namespace Racer
 
     double CrashImpulse() const { return crashImpulse > 0 ? crashImpulse : (stage <= 1 ? 1200.0 : 5000.0); }
     double CrashPenalty() const { return crashPenalty > 0 ? crashPenalty : (stage <= 1 ? 10.0 : 5.0); }
+    double DriftScale() const { return driftScale >= 0.0 ? driftScale : (stage >= 2 ? 0.20 : 0.0); }
   };
+
+  // Quality of a controlled corner drift in [0, 1] (0 on straights, grass, low speed, or wrong-way slip).
+  inline double DriftQuality(const Vehicle &car, const CarStatus &st, const Track &t, const RaceEnvConfig &cfg)
+  {
+    if (car.Speed() < cfg.driftMinSpeed) return 0.0;
+    for (int w = 0; w < 4; w++)
+      if (st.wheelSurface[w] == Surface::Grass) return 0.0;
+    double k0 = t.At(st.hint).curvature;
+    int ahead = st.hint + (int)std::round(12.0 / Track::kSpacing);
+    double k1 = t.At(ahead).curvature;
+    double kappa = std::fabs(k1) > std::fabs(k0) ? k1 : k0;
+    if (std::fabs(kappa) < cfg.driftMinCurvature) return 0.0;
+
+    double slip = car.BodySlip();
+    // Turning left (kappa > 0): tail swings right -> velocity points right of heading -> BodySlip() < 0.
+    if (slip * kappa >= 0.0) return 0.0;
+    double a = std::fabs(slip);
+    if (a <= cfg.driftSlipMin || a >= cfg.driftSlipMax) return 0.0;
+    if (a < cfg.driftSlipOptLo) return (a - cfg.driftSlipMin) / (cfg.driftSlipOptLo - cfg.driftSlipMin);
+    if (a <= cfg.driftSlipOptHi) return 1.0;
+    return (cfg.driftSlipMax - a) / (cfg.driftSlipMax - cfg.driftSlipOptHi);
+  }
 
   class RaceEnv
   {
@@ -213,22 +248,26 @@ namespace Racer
       for (int w = 0; w < 4; w++) grassWheels += st.wheelSurface[w] == Surface::Grass;
 
       StepResult r;
-      double progress = cfg.progressScale * (st.progress - before);
+      double dp = st.progress - before;
+      double progress = cfg.progressScale * dp;
+      double drift = cfg.DriftScale() * DriftQuality(world.cars[0], st, world.track, cfg) * std::max(0.0, dp);
       double wallTerm = -cfg.wallScale * wall;
       double grass = -cfg.grassPenalty * grassWheels / 4.0;
       double jerk = -cfg.steerJerk * std::fabs(target.steer - m_prevSteer);
+      double slow = world.cars[0].Speed() < 1.0 ? -cfg.slowPenalty : 0.0;
       m_prevSteer = target.steer;
       double end = 0;
 
       if (st.progress > m_bestProgress + 2.0) { m_bestProgress = st.progress; m_lastGain = m_time; }
       if (wall > cfg.CrashImpulse()) { r.terminal = true; r.reason = "crash"; end = -cfg.CrashPenalty(); }
       else if (st.wrongWayTime > cfg.wrongWayTime) { r.terminal = true; r.reason = "wrong way"; end = -cfg.CrashPenalty(); }
-      else if (m_time - m_lastGain > cfg.stuckTime) { r.terminal = true; r.reason = "stuck"; end = -0.5 * cfg.CrashPenalty(); }
+      else if (m_time - m_lastGain > cfg.stuckTime) { r.terminal = true; r.reason = "stuck"; end = -cfg.stuckPenalty; }
       else if (cfg.lapsToFinish > 0 && st.lap >= cfg.lapsToFinish) { r.truncated = true; r.reason = "finished"; }
       else if (m_time >= cfg.episodeTime) { r.truncated = true; r.reason = "time"; }
 
-      r.reward = progress + wallTerm + grass + jerk + end;
-      terms = {{"progress", progress}, {"wall", wallTerm}, {"grass", grass}, {"jerk", jerk}, {"end", end}};
+      r.reward = progress + drift + wallTerm + grass + jerk + slow + end;
+      terms = {{"progress", progress}, {"drift", drift}, {"wall", wallTerm}, {"grass", grass},
+               {"jerk", jerk}, {"slow", slow}, {"end", end}};
       m_lastWall = wall;
       return r;
     }
@@ -259,12 +298,55 @@ namespace Racer
     {
       std::uniform_real_distribution<double> u(0, 1);
       const Track &t = world.track;
-      int index = (int)(u(m_rng) * t.points.size()) % (int)t.points.size();
+      int n = (int)t.points.size();
+      double mode = u(m_rng);
+
+      if (mode < 0.15) {
+        // Recovery start: stopped or crawling, off-centre (including grass), heading skewed 0.4..1.2 rad.
+        int index = (int)(u(m_rng) * n) % n;
+        const TrackPoint &tp = t.At(index);
+        double maxLat = std::max(3.0, t.wallOffset - 3.5);
+        double lateral = (u(m_rng) * 2 - 1) * maxLat;
+        double skew = (u(m_rng) < 0.5 ? 1.0 : -1.0) * (0.4 + 0.8 * u(m_rng));
+        double heading = std::atan2(tp.tangent.y, tp.tangent.x) + skew;
+        world.Place(0, tp.pos + tp.normal * lateral, heading);
+        double speed = u(m_rng) < 0.6 ? 0.0 : 3.0 * u(m_rng);
+        if (speed > 0) {
+          Vehicle &car = world.cars[0];
+          car.SetVelocity(Rotate(Vec2(1, 0), heading) * speed, 0.0);
+          car.SelectGear();
+        }
+        return;
+      }
+
+      if (mode < 0.35) {
+        // Dynamic mid-drift start: in a corner with an initial body slip so the agent learns to catch and hold slides.
+        int index = (int)(u(m_rng) * n) % n;
+        for (int tries = 0; tries < 25; tries++) {
+          int cand = (int)(u(m_rng) * n) % n;
+          if (std::fabs(t.At(cand).curvature) >= cfg.driftMinCurvature) { index = cand; break; }
+        }
+        const TrackPoint &tp = t.At(index);
+        double lateral = (u(m_rng) * 2 - 1) * 3.0;
+        double velDir = std::atan2(tp.tangent.y, tp.tangent.x);
+        double dir = tp.curvature >= 0 ? 1.0 : -1.0;
+        double slipMag = 0.25 + 0.30 * u(m_rng);   // 0.25..0.55 rad
+        double heading = velDir + dir * slipMag;   // nose pointed into the corner
+        double speed = std::min(SafeSpeed(index), 14.0 + 10.0 * u(m_rng));
+        world.Place(0, tp.pos + tp.normal * lateral, heading);
+        Vehicle &car = world.cars[0];
+        double yawRate = Clamp(speed * tp.curvature, -1.5, 1.5);
+        car.SetVelocity(Rotate(Vec2(1, 0), velDir) * speed, yawRate);
+        car.SelectGear();
+        return;
+      }
+
+      int index = (int)(u(m_rng) * n) % n;
       const TrackPoint &tp = t.At(index);
       double lateral = (u(m_rng) * 2 - 1) * 3.0;
       double heading = std::atan2(tp.tangent.y, tp.tangent.x) + (u(m_rng) * 2 - 1) * 0.15;
       world.Place(0, tp.pos + tp.normal * lateral, heading);
-      double speed = u(m_rng) < 0.2 ? 0.0 : SafeSpeed(index) * (0.2 + 0.7 * u(m_rng));
+      double speed = u(m_rng) < 0.15 ? 0.0 : SafeSpeed(index) * (0.2 + 0.7 * u(m_rng));
       if (speed > 0) {
         Vehicle &car = world.cars[0];
         car.SetVelocity(Rotate(Vec2(1, 0), heading) * speed, speed * tp.curvature);

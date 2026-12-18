@@ -32,8 +32,8 @@ namespace Racer
     long seed = -1;            // >= 0: reproducible run, files named <model>_sN
     int hidden = 256;
     double noise = 0.1;
-    long demoSteps = 50000;
-    long criticWarmup = 20000;
+    long demoSteps = 20000;
+    long criticWarmup = 30000;
     int bcEpochs = 30;
     long evalEvery = 10000;
     std::string model;         // path prefix override
@@ -98,6 +98,7 @@ namespace Racer
     double wallImpulse = 0;    // total N s
     double grassShare = 0;     // share of decisions with a wheel on the grass
     double maxSlip = 0;        // rad
+    double driftDistance = 0;  // quality-weighted corner drift distance (m)
     double topSpeed = 0;       // m/s
     const char *end = "";
   };
@@ -106,13 +107,13 @@ namespace Racer
   {
     std::vector<TrackResult> tracks;
     int finished = 0, crashes = 0;
-    double completion = 0, lapTimeSum = 0, wallImpulse = 0;
+    double completion = 0, lapTimeSum = 0, wallImpulse = 0, driftDistance = 0;
 
-    // Higher is better: finish everything cleanly first, then go fast.
+    // Higher is better: finish everything cleanly first, then balance lap speed and corner drifting.
     double Score(int stage) const
     {
       double s = 100.0 * completion - 20.0 * crashes - wallImpulse / 1000.0;
-      if (stage >= 2 && finished == (int)tracks.size()) s += 1000.0 - lapTimeSum;
+      if (stage >= 2 && finished == (int)tracks.size()) s += (1000.0 - lapTimeSum) + 0.3 * driftDistance;
       return s;
     }
   };
@@ -143,6 +144,7 @@ namespace Racer
       TrackResult tr;
       tr.name = nt.first;
       long n = 0, grass = 0;
+      double prevProgress = env.world.status[0].progress;
       while (true) {
         RaceEnv::StepResult r = env.Step(policy(env));
         const CarStatus &st = env.world.status[0];
@@ -152,6 +154,9 @@ namespace Racer
         for (int w = 0; w < 4; w++) onGrass |= st.wheelSurface[w] == Surface::Grass;
         grass += onGrass;
         tr.maxSlip = std::max(tr.maxSlip, std::fabs(car.BodySlip()));
+        double dp = std::max(0.0, st.progress - prevProgress);
+        prevProgress = st.progress;
+        tr.driftDistance += DriftQuality(car, st, env.world.track, env.cfg) * dp;
         tr.topSpeed = std::max(tr.topSpeed, car.Speed());
         if (r.terminal || r.truncated) {
           tr.end = r.reason;
@@ -171,6 +176,7 @@ namespace Racer
       sum.completion += tr.completion / tracks.size();
       sum.lapTimeSum += tr.lapTime;
       sum.wallImpulse += tr.wallImpulse;
+      sum.driftDistance += tr.driftDistance;
     }
     return sum;
   }
@@ -183,12 +189,12 @@ namespace Racer
   inline void PrintEval(const EvalSummary &s)
   {
     for (const TrackResult &t : s.tracks) {
-      printf("  %-12s %-9s laps %4.2f  best lap %6.1f s  time %6.1f s  wall %7.0f N s  grass %4.1f%%  slip %4.2f rad  top %5.1f km/h\n",
+      printf("  %-12s %-9s laps %4.2f  best lap %6.1f s  time %6.1f s  wall %7.0f N s  grass %4.1f%%  slip %4.2f rad  drift %5.0f m  top %5.1f km/h\n",
              t.name.c_str(), t.end, t.completion, t.lapTime, t.time, t.wallImpulse, 100 * t.grassShare, t.maxSlip,
-             t.topSpeed * 3.6);
+             t.driftDistance, t.topSpeed * 3.6);
     }
-    printf("  finished %d/%zu, crashes %d, completion %.0f%%, lap-time sum %.1f s, wall impulse %.0f N s\n",
-           s.finished, s.tracks.size(), s.crashes, 100 * s.completion, s.lapTimeSum, s.wallImpulse);
+    printf("  finished %d/%zu, crashes %d, completion %.0f%%, lap-time sum %.1f s, drift %.0f m, wall impulse %.0f N s\n",
+           s.finished, s.tracks.size(), s.crashes, 100 * s.completion, s.lapTimeSum, s.driftDistance, s.wallImpulse);
   }
 
   // ---- training ----
@@ -270,7 +276,7 @@ namespace Racer
     RaceEnv env(StageConfig(o.stage), envSeed);
     RL::Td3Agent agent(RacerTd3Config(o.hidden, o.noise));
     std::string prefix = RacerModelPrefix(o, o.stage);
-    auto evalTracks = EvalTracks(5);
+    auto evalTracks = EvalTracks(10);
     EpisodeLog log;
     auto start = std::chrono::steady_clock::now();
     auto minutes = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / 60; };
@@ -327,10 +333,10 @@ namespace Racer
         bool improved = score > best;
         if (improved) { best = score; agent.Save(prefix); }
         printf("step %7ld | %5.1f min | ep %5ld (crash %ld stuck %ld wrong %ld) | last-50 return %7.1f dist %6.0f m"
-               " | eval fin %d/%zu crash %d compl %3.0f%% laps %6.1f s wall %6.0f | score %7.1f%s\n",
+               " | eval fin %d/%zu crash %d compl %3.0f%% laps %6.1f s drift %5.0f m wall %6.0f | score %7.1f%s\n",
                t - warm, minutes(), log.episodes, log.crashes, log.stuck, log.wrongWay, EpisodeLog::Mean(log.returns),
                EpisodeLog::Mean(log.distances), ev.finished, ev.tracks.size(), ev.crashes, 100 * ev.completion,
-               ev.lapTimeSum, ev.wallImpulse, score, improved ? " *" : "");
+               ev.lapTimeSum, ev.driftDistance, ev.wallImpulse, score, improved ? " *" : "");
         fflush(stdout);
       }
     }
