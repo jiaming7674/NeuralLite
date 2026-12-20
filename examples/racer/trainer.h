@@ -55,7 +55,8 @@ namespace Racer
   {
     std::vector<std::string> candidates;
     if (!preferred.empty()) candidates.push_back(preferred);
-    for (const char *p : {"models/racer_c2", "models/racer_c1", "models/pretrained/racer_c2", "models/pretrained/racer_c1"})
+    for (const char *p : {"models/racer_c2", "models/racer_c2_s3", "models/racer_c2_s2", "models/racer_c2_s1",
+                          "models/racer_c1", "models/racer_c1_s1", "models/pretrained/racer_c2", "models/pretrained/racer_c1"})
       candidates.push_back(p);
     for (const std::string &p : candidates)
       if (ModelFileExists(p + "_actor")) return p;

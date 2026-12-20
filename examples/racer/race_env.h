@@ -51,10 +51,11 @@ namespace Racer
     return a;
   }
 
-  // Pedals move towards the requested position at a foot's speed; steering goes straight
-  // to the rack (Vehicle::Step limits the road-wheel rate).
+  // Pedals and steering move towards the requested position at a driver's speed
+  // (Vehicle::Step still limits the road-wheel rate).
   struct PedalRamp
   {
+    double steerRate = 5.0;   // normalized steer units/s (0 -> full lock in 0.2 s)
     double throttleUp = 8.0, throttleDown = 10.0, brakeUp = 8.0, brakeDown = 10.0;   // per second
     Controls out;
 
@@ -62,7 +63,7 @@ namespace Racer
 
     const Controls &Update(const Controls &target, double dt)
     {
-      out.steer = target.steer;
+      out.steer = Approach(out.steer, target.steer, steerRate * dt);
       out.throttle = Approach(out.throttle, target.throttle,
                               (target.throttle > out.throttle ? throttleUp : throttleDown) * dt);
       out.brake = Approach(out.brake, target.brake, (target.brake > out.brake ? brakeUp : brakeDown) * dt);
@@ -129,7 +130,11 @@ namespace Racer
     double progressScale = 0.1;    // reward per metre along the track
     double wallScale = 1e-3;       // penalty per N s of wall impulse
     double grassPenalty = 0.05;    // per decision, all four wheels on grass
-    double steerJerk = 0.004;      // per unit change of the steering action (relaxed for counter-steering)
+    double steerJerk = -1.0;       // < 0: auto (0.004 in stage 1, 0.10 in stage >= 2; quadratic)
+    double pedalJerk = -1.0;       // < 0: auto (0.0 in stage 1, 0.08 in stage >= 2; quadratic)
+    double straightSteer = -1.0;   // < 0: auto (0.0 in stage 1, 0.04 in stage >= 2; steer^2 on straights)
+    double straightMaxCurvature = 0.005;   // 1/m (radius > 200 m treated as straight)
+    double timePenalty = -1.0;     // < 0: auto (0.0 in stage 1, 0.015 in stage >= 2; per decision)
     double slowPenalty = 0.05;     // per decision when speed < 1 m/s (discourages parking)
     double stuckPenalty = 8.0;     // terminal penalty when stuck
     double stuckTime = 4.0;        // s without 2 m of new progress
@@ -152,6 +157,10 @@ namespace Racer
     double CrashImpulse() const { return crashImpulse > 0 ? crashImpulse : (stage <= 1 ? 1200.0 : 5000.0); }
     double CrashPenalty() const { return crashPenalty > 0 ? crashPenalty : (stage <= 1 ? 10.0 : 5.0); }
     double DriftScale() const { return driftScale >= 0.0 ? driftScale : (stage >= 2 ? 0.20 : 0.0); }
+    double SteerJerk() const { return steerJerk >= 0.0 ? steerJerk : (stage >= 2 ? 0.10 : 0.004); }
+    double PedalJerk() const { return pedalJerk >= 0.0 ? pedalJerk : (stage >= 2 ? 0.08 : 0.0); }
+    double StraightSteer() const { return straightSteer >= 0.0 ? straightSteer : (stage >= 2 ? 0.04 : 0.0); }
+    double TimePenalty() const { return timePenalty >= 0.0 ? timePenalty : (stage >= 2 ? 0.015 : 0.0); }
   };
 
   // Quality of a controlled corner drift in [0, 1] (0 on straights, grass, low speed, or wrong-way slip).
@@ -174,6 +183,29 @@ namespace Racer
     if (a < cfg.driftSlipOptLo) return (a - cfg.driftSlipMin) / (cfg.driftSlipOptLo - cfg.driftSlipMin);
     if (a <= cfg.driftSlipOptHi) return 1.0;
     return (cfg.driftSlipMax - a) / (cfg.driftSlipMax - cfg.driftSlipOptHi);
+  }
+
+  // Per-step reward breakdown shared between RaceEnv::Step and the GUI AI monitor.
+  inline std::vector<std::pair<std::string, double>> ComputeStepRewardTerms(
+      const Vehicle &car, const CarStatus &st, const Track &track, const RaceEnvConfig &cfg,
+      double dp, double wallImpulse, double steer, double steerDelta, double pedalDelta)
+  {
+    int grassWheels = 0;
+    for (int w = 0; w < 4; w++) grassWheels += st.wheelSurface[w] == Surface::Grass;
+    double progress = cfg.progressScale * dp;
+    double drift = cfg.DriftScale() * DriftQuality(car, st, track, cfg) * std::max(0.0, dp);
+    double wallTerm = -cfg.wallScale * wallImpulse;
+    double grass = -cfg.grassPenalty * grassWheels / 4.0;
+    double steerJerk = -cfg.SteerJerk() * steerDelta * steerDelta;
+    double pedalJerk = -cfg.PedalJerk() * pedalDelta * pedalDelta;
+    double k0 = std::fabs(track.At(st.hint).curvature);
+    double k1 = std::fabs(track.At(st.hint + (int)std::round(12.0 / Track::kSpacing)).curvature);
+    double straight = (std::max(k0, k1) < cfg.straightMaxCurvature) ? -cfg.StraightSteer() * steer * steer : 0.0;
+    double timeTerm = -cfg.TimePenalty();
+    double slow = car.Speed() < 1.0 ? -cfg.slowPenalty : 0.0;
+    return {{"progress", progress}, {"drift", drift}, {"wall", wallTerm}, {"grass", grass},
+            {"steerJerk", steerJerk}, {"pedalJerk", pedalJerk}, {"straight", straight},
+            {"time", timeTerm}, {"slow", slow}};
   }
 
   class RaceEnv
@@ -219,6 +251,7 @@ namespace Racer
       if (randomStart) PlaceRandomly();
       pedals.Reset();
       m_prevSteer = 0;
+      m_prevPedal = 0;
       m_time = 0;
       m_bestProgress = world.status[0].progress;
       m_lastGain = 0;
@@ -236,7 +269,6 @@ namespace Racer
       Controls target = ActionToControls(action);
       const CarStatus &st = world.status[0];
       double before = st.progress, wall = 0;
-      int grassWheels = 0;
       std::vector<Controls> controls(world.cars.size());
       for (int i = 0; i < kAiSubsteps; i++) {
         controls[0] = pedals.Update(target, kPhysicsDt);
@@ -245,17 +277,14 @@ namespace Racer
       }
       world.events.clear();
       m_time += kControlDt;
-      for (int w = 0; w < 4; w++) grassWheels += st.wheelSurface[w] == Surface::Grass;
 
       StepResult r;
       double dp = st.progress - before;
-      double progress = cfg.progressScale * dp;
-      double drift = cfg.DriftScale() * DriftQuality(world.cars[0], st, world.track, cfg) * std::max(0.0, dp);
-      double wallTerm = -cfg.wallScale * wall;
-      double grass = -cfg.grassPenalty * grassWheels / 4.0;
-      double jerk = -cfg.steerJerk * std::fabs(target.steer - m_prevSteer);
-      double slow = world.cars[0].Speed() < 1.0 ? -cfg.slowPenalty : 0.0;
+      double pedal = target.brake > 0.01 ? -target.brake : target.throttle;
+      terms = ComputeStepRewardTerms(world.cars[0], st, world.track, cfg, dp, wall,
+                                     target.steer, target.steer - m_prevSteer, pedal - m_prevPedal);
       m_prevSteer = target.steer;
+      m_prevPedal = pedal;
       double end = 0;
 
       if (st.progress > m_bestProgress + 2.0) { m_bestProgress = st.progress; m_lastGain = m_time; }
@@ -265,9 +294,9 @@ namespace Racer
       else if (cfg.lapsToFinish > 0 && st.lap >= cfg.lapsToFinish) { r.truncated = true; r.reason = "finished"; }
       else if (m_time >= cfg.episodeTime) { r.truncated = true; r.reason = "time"; }
 
-      r.reward = progress + drift + wallTerm + grass + jerk + slow + end;
-      terms = {{"progress", progress}, {"drift", drift}, {"wall", wallTerm}, {"grass", grass},
-               {"jerk", jerk}, {"slow", slow}, {"end", end}};
+      terms.push_back({"end", end});
+      r.reward = 0;
+      for (const auto &t : terms) r.reward += t.second;
       m_lastWall = wall;
       return r;
     }
@@ -279,7 +308,7 @@ namespace Racer
   private:
     std::vector<Track> m_pool;
     std::mt19937 m_rng;
-    double m_prevSteer = 0, m_time = 0, m_bestProgress = 0, m_lastGain = 0, m_lastWall = 0;
+    double m_prevSteer = 0, m_prevPedal = 0, m_time = 0, m_bestProgress = 0, m_lastGain = 0, m_lastWall = 0;
 
     // A speed the car can carry here: the tightest corner within braking distance.
     double SafeSpeed(int index) const

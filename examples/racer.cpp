@@ -589,6 +589,9 @@ namespace
     long trackSeed = -1;   // -1: the standard circuit
     int bots = 3;
     bool spectate = false;
+    bool startAi = false;  // --ai: start with the loaded TD3 model driving the player car
+    std::string model;     // --model PREFIX: override automatic model lookup
+    int hidden = 256;      // --hidden N: network width matching the checkpoint
     std::string shot;      // --shot FILE: save a screenshot after a few seconds and quit
     int shotCam = -1;      // --cam N: start in camera mode N (0 god, 1 chase, 2 top)
     double shotTime = 6.0;
@@ -720,7 +723,77 @@ int RunGui(const GuiOptions &opt)
   Telemetry telemetry;
   Trails trails;
   SensorConfig sensorCfg;
+  SensorConfig aiSensorCfg = AiSensorConfig();
   AiInfo noAi;
+  AiInfo aiInfo;
+  std::string modelPrefix = FindRacerModel(opt.model);
+  std::unique_ptr<RL::Td3Agent> aiAgent;
+  std::string aiLabel;
+  if (!modelPrefix.empty()) {
+    auto agent = std::make_unique<RL::Td3Agent>(RacerTd3Config(opt.hidden, 0.0));
+    if (agent->Load(modelPrefix)) {
+      agent->randomWarmup = false;
+      aiAgent = std::move(agent);
+      size_t slash = modelPrefix.find_last_of("/\\");
+      aiLabel = slash == std::string::npos ? modelPrefix : modelPrefix.substr(slash + 1);
+      printf("GUI loaded AI model: %s\n", modelPrefix.c_str());
+    }
+  }
+  RaceEnvConfig aiRewardCfg = StageConfig(modelPrefix.find("_c2") != std::string::npos ? 2 : 1);
+  PedalRamp aiPedals;
+  Controls aiTarget;
+  bool aiActive = false;
+  bool savedTcs = true, savedAbs = true, savedRev = true;
+  int aiSubstep = 0;
+  double aiStepStartProgress = player >= 0 ? world.status[player].progress : 0.0;
+  double aiStepWall = 0.0;
+  double aiPrevSteer = 0.0;
+  double aiPrevPedal = 0.0;
+
+  auto stepAiDecision = [&]() {
+    SensorReading sr = ReadSensors(world, player, aiSensorCfg);
+    Eigen::RowVectorXd obs = BuildObservation(world, player, sr, aiSensorCfg, aiPedals.out);
+    Eigen::RowVectorXd act = aiAgent->Act(obs, false);
+    aiTarget = ActionToControls(act);
+    aiInfo.attached = true;
+    aiInfo.name = aiLabel;
+    aiInfo.observation.assign(obs.data(), obs.data() + obs.size());
+    aiInfo.action = {aiTarget.steer, aiTarget.throttle, aiTarget.brake};
+    aiInfo.q = aiAgent->Q(obs, act);
+    aiStepStartProgress = world.status[player].progress;
+    aiStepWall = 0.0;
+  };
+
+  auto setAiActive = [&](bool on) {
+    if (player < 0 || !aiAgent || on == aiActive) return;
+    Vehicle &pc = world.cars[player];
+    if (on) {
+      savedTcs = pc.tcsAssist;
+      savedAbs = pc.absAssist;
+      savedRev = pc.allowReverse;
+      pc.tcsAssist = false;
+      pc.absAssist = false;
+      pc.allowReverse = false;
+      aiPedals.Reset();
+      aiTarget = Controls();
+      aiSubstep = 0;
+      aiPrevSteer = 0.0;
+      aiPrevPedal = 0.0;
+      aiInfo = AiInfo();
+      names[player] = "AI";
+      aiActive = true;
+      stepAiDecision();
+    }
+    else {
+      pc.tcsAssist = savedTcs;
+      pc.absAssist = savedAbs;
+      pc.allowReverse = savedRev;
+      names[player] = "YOU";
+      aiActive = false;
+      aiInfo = AiInfo();
+    }
+  };
+  if (opt.startAi && player >= 0 && aiAgent) setAiActive(true);
   RenderTexture2D pipTex{};   // sized to the UI scale below
   bool uiAuto = true;
   float uiManual = 1.0f;
@@ -781,8 +854,16 @@ int RunGui(const GuiOptions &opt)
     if (IsKeyPressed(KEY_R)) {
       world.Respawn(player >= 0 ? player : selected);
       keyboard.Reset();
+      if (aiActive && player >= 0) {
+        aiPedals.Reset();
+        aiSubstep = 0;
+        aiPrevSteer = 0.0;
+        aiPrevPedal = 0.0;
+        stepAiDecision();
+      }
     }
     if (player >= 0) {
+      if (aiAgent && rig.mode != CamMode::God && IsKeyPressed(KEY_A)) setAiActive(!aiActive);
       Vehicle &pc = world.cars[player];
       if (IsKeyPressed(KEY_T)) pc.tcsAssist = !pc.tcsAssist;
       if (IsKeyPressed(KEY_B)) pc.absAssist = !pc.absAssist;
@@ -808,7 +889,7 @@ int RunGui(const GuiOptions &opt)
     if (player >= 0 && !opt.shot.empty()) {
       controls[player] = BotDriver().Drive(world, player);   // screenshot runs: a bot drives the player car
     }
-    else if (player >= 0) {
+    else if (player >= 0 && !aiActive) {
       KeyboardState k;
       k.left = IsKeyDown(KEY_LEFT);
       k.right = IsKeyDown(KEY_RIGHT);
@@ -829,7 +910,25 @@ int RunGui(const GuiOptions &opt)
     if (!paused) {
       accum += frame;
       while (accum >= kPhysicsDt) {
+        if (player >= 0 && aiActive && opt.shot.empty()) {
+          if (aiSubstep == 0) stepAiDecision();
+          controls[player] = aiPedals.Update(aiTarget, kPhysicsDt);
+        }
         world.Step(controls);
+        if (player >= 0 && aiActive && opt.shot.empty()) {
+          aiStepWall += world.status[player].wallImpulse;
+          aiSubstep++;
+          if (aiSubstep >= kAiSubsteps) {
+            double dp = world.status[player].progress - aiStepStartProgress;
+            double pedal = aiTarget.brake > 0.01 ? -aiTarget.brake : aiTarget.throttle;
+            aiInfo.reward = ComputeStepRewardTerms(world.cars[player], world.status[player], world.track,
+                                                   aiRewardCfg, dp, aiStepWall, aiTarget.steer,
+                                                   aiTarget.steer - aiPrevSteer, pedal - aiPrevPedal);
+            aiPrevSteer = aiTarget.steer;
+            aiPrevPedal = pedal;
+            aiSubstep = 0;
+          }
+        }
         accum -= kPhysicsDt;
       }
       // bots that are stuck or facing the wrong way go back on the track
@@ -843,7 +942,9 @@ int RunGui(const GuiOptions &opt)
       telemetry.Record(world, selected);
     }
     rig.Update(world, selected, frame, true);
-    SensorReading sensors = ReadSensors(world, selected, sensorCfg);
+    const AiInfo &panelAi = (selected == player && aiActive) ? aiInfo : noAi;
+    const SensorConfig &panelSensorCfg = (selected == player && aiActive) ? aiSensorCfg : sensorCfg;
+    SensorReading sensors = ReadSensors(world, selected, panelSensorCfg);
 
     // UI scale: fit the 1440 x 900 layout to the window (or the Ctrl +/- choice)
     float ui = uiAuto ? std::clamp(std::min(GetScreenWidth() / 1440.0f, GetScreenHeight() / 900.0f), 0.6f, 3.0f)
@@ -909,7 +1010,8 @@ int RunGui(const GuiOptions &opt)
         Ui::DrawT(TextFormat("%s  %s", names[selected].c_str(), CamModeName(pipRig.mode)), (int)dst.x + 6,
                  (int)(dst.y + dst.height - 18), 14, RAYWHITE);
       }
-      if (show.sensors) DrawSensorPanel(Rectangle{(float)sw - 340, standH + 20, 330, SensorPanelHeight(noAi)}, sensors, sensorCfg, noAi);
+      if (show.sensors) DrawSensorPanel(Rectangle{(float)sw - 340, standH + 20, 330, SensorPanelHeight(panelAi)},
+                                        sensors, panelSensorCfg, panelAi);
       if (show.driver) DrawDriverPanel(Rectangle{10, (float)sh - 290, 440, 280}, world.cars[selected], telemetry, false);
       if (show.tires) DrawTirePanel(Rectangle{(float)sw - 530, (float)sh - 310, 520, 300}, world.cars[selected],
                                     world.status[selected], telemetry);
@@ -918,7 +1020,7 @@ int RunGui(const GuiOptions &opt)
     if (help) {
       const char *lines[] = {
         "DRIVE    arrows (hold Down at a stop to reverse)   Shift fine control   R back on track",
-        "         T traction control   B ABS   [ ] CG back / forward   - = CG lower / higher",
+        "         A AI driver (chase/top)   T traction control   B ABS   [ ] CG back/fwd   - = CG height",
         "CAMERA   C god / chase / top   Tab or click: select car   Z auto-frame / follow   Home whole track",
         "         god view: right-drag orbit, wheel zoom, WASD / middle-drag pan",
         "PANELS   0 all   1 race   2 driver   3 tires   4 AI view   5 picture-in-picture",
@@ -975,10 +1077,13 @@ int main(int argc, char **argv)
     else if (strcmp(argv[i], "--track") == 0 && i + 1 < argc) opt.trackSeed = atol(argv[++i]);
     else if (strcmp(argv[i], "--bots") == 0 && i + 1 < argc) opt.bots = atoi(argv[++i]);
     else if (strcmp(argv[i], "--spectate") == 0) opt.spectate = true;
+    else if (strcmp(argv[i], "--ai") == 0) opt.startAi = true;
     else if (strcmp(argv[i], "--shot") == 0 && i + 1 < argc) opt.shot = argv[++i];
     else if (strcmp(argv[i], "--cam") == 0 && i + 1 < argc) opt.shotCam = atoi(argv[++i]);
     else if (strcmp(argv[i], "--shot-time") == 0 && i + 1 < argc) opt.shotTime = atof(argv[++i]);
   }
+  opt.model = train.model;
+  opt.hidden = train.hidden;
   if (mode == 1) return TrainRacer(train);
   if (mode == 2) return EvalRacer(train, (int)std::max(1L, count), laps);
   if (mode == 3) { EvalBot((int)std::max(1L, count), laps); return 0; }
