@@ -50,9 +50,9 @@ public:
     steps = 0;
   }
 
-  Eigen::RowVectorXd Observe() const
+  Neural::RowVec Observe() const
   {
-    Eigen::RowVectorXd s(stateSize);
+    Neural::RowVec s(stateSize);
     s << cos(theta), sin(theta), thetaDot / maxSpeed;
     return s;
   }
@@ -125,8 +125,8 @@ struct EpisodeStats
 
 void TrainStep(Pendulum &env, RL::Td3Agent &agent, EpisodeStats &stats, double extraTorque = 0.0)
 {
-  Eigen::RowVectorXd state = env.Observe();
-  Eigen::RowVectorXd action = agent.Act(state, true);
+  Neural::RowVec state = env.Observe();
+  Neural::RowVec action = agent.Act(state, true);
   double reward = env.Step(action(0), extraTorque);
 
   // The time limit is not a real terminal state, so always bootstrap.

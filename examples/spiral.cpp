@@ -31,8 +31,8 @@ const Color classColors[kClasses] = { {230, 80, 80, 255}, {70, 160, 70, 255}, {7
 
 
 struct Dataset {
-  MatrixXd x;   // samples x 2
-  MatrixXd y;   // samples x kClasses, one-hot
+  Mat x;   // samples x 2
+  Mat y;   // samples x kClasses, one-hot
 };
 
 // Arm k: radius r in [0, 1], angle grows with r plus Gaussian noise.
@@ -40,7 +40,7 @@ Dataset MakeSpiral(std::mt19937& rng)
 {
   std::normal_distribution<double> noise(0.0, kNoise);
   int n = kClasses * kPointsPerClass;
-  Dataset d{ MatrixXd(n, 2), MatrixXd::Zero(n, kClasses) };
+  Dataset d{ Mat(n, 2), Mat::Zero(n, kClasses) };
   for (int k = 0; k < kClasses; k++) {
     for (int i = 0; i < kPointsPerClass; i++) {
       int row = k * kPointsPerClass + i;
@@ -70,7 +70,7 @@ Network* BuildClassifier()
 // Fraction of rows whose argmax prediction matches the one-hot label.
 double Accuracy(Network& net, const Dataset& d)
 {
-  MatrixXd logits = net.PredictBatch(d.x);
+  Mat logits = net.PredictBatch(d.x);
   int correct = 0;
   for (int i = 0; i < logits.rows(); i++) {
     Index pred, label;
@@ -130,7 +130,7 @@ int RunGui()
   Network* net = BuildClassifier();
 
   // Centres of the background grid cells, evaluated in one batch.
-  MatrixXd grid(gridCells * gridCells, 2);
+  Mat grid(gridCells * gridCells, 2);
   for (int gy = 0; gy < gridCells; gy++) {
     for (int gx = 0; gx < gridCells; gx++) {
       grid(gy * gridCells + gx, 0) = ((gx + 0.5) / gridCells * 2 - 1) * viewRange;
@@ -160,7 +160,7 @@ int RunGui()
     }
 
     // Repaint decision regions: pale class colour, darker where the model is confident.
-    MatrixXd probs = Softmax().Compute(net->PredictBatch(grid));
+    Mat probs = Softmax().Compute(net->PredictBatch(grid));
     Color* pixels = (Color*)regions.data;
     for (int i = 0; i < probs.rows(); i++) {
       Index k;

@@ -27,14 +27,14 @@ Activation_Layer::~Activation_Layer()
 }
 
 
-MatrixXd Activation_Layer::FeedForward(const MatrixXd& input_data)
+Mat Activation_Layer::FeedForward(const Mat& input_data)
 {
   this->m_input = input_data;
   return this->p_activation->Compute(input_data);
 }
 
 
-MatrixXd Activation_Layer::BackPropagation(const MatrixXd& output_error, double /*learning_rate*/)
+Mat Activation_Layer::BackPropagation(const Mat& output_error, double /*learning_rate*/)
 {
   return this->p_activation->Backward(this->m_input, output_error);
 }

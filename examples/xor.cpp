@@ -4,7 +4,6 @@
 #include "layers/activation_layer.h"
 
 #include <Eigen/Eigen>
-#include <Eigen/Dense>
 
 using namespace std;
 using namespace Eigen;
@@ -13,21 +12,21 @@ using namespace Neural;
 
 int main(int argc, char *argv[])
 {
-  MatrixXd x_data(4, 2);
+  Mat x_data(4, 2);
   x_data <<
             0, 0,
             0, 1,
             1, 0,
             1, 1;
 
-  MatrixXd x_train(4, 1);
+  Mat x_train(4, 1);
 
   x_train << 0,
              1,
              1,
              0;
 
-  MatrixXd x_test(4, 2);
+  Mat x_test(4, 2);
   x_test <<
             1, 1,
             0, 1,
@@ -52,7 +51,7 @@ int main(int argc, char *argv[])
     cout << "predict : " << y << "\t| result : " << maxCol << " | max " << max << endl;
   }
 
-  cout << "Test loss : " << net->Evaluate(x_test, (MatrixXd(4, 1) << 0, 1, 0, 1).finished()) << endl;
+  cout << "Test loss : " << net->Evaluate(x_test, (Mat(4, 1) << 0, 1, 0, 1).finished()) << endl;
 
   net->SaveModel("models/test");
 

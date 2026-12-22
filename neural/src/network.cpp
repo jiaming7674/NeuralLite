@@ -63,7 +63,7 @@ void Network::UseOptimizer(Optimizer* optimizer)
  * Each epoch shuffles the samples, then for every batch runs forward,
  * computes the loss, and back-propagates (each layer updates itself).
  */
-void Network::Fit(Eigen::MatrixXd x_train, Eigen::MatrixXd y_train, int epochs, double learning_rate, int batch_size, int verbose)
+void Network::Fit(Mat x_train, Mat y_train, int epochs, double learning_rate, int batch_size, int verbose)
 {
   int samples = x_train.rows();
   int cols = x_train.cols();
@@ -87,8 +87,8 @@ void Network::Fit(Eigen::MatrixXd x_train, Eigen::MatrixXd y_train, int epochs, 
       int j = b * batch_size;
       int current_batch_size = std::min(batch_size, samples - j);
 
-      Eigen::MatrixXd output = x_train.block(j, 0, current_batch_size, cols);
-      Eigen::MatrixXd y_batch = y_train.block(j, 0, current_batch_size, y_train.cols());
+      Mat output = x_train.block(j, 0, current_batch_size, cols);
+      Mat y_batch = y_train.block(j, 0, current_batch_size, y_train.cols());
 
       // Forward pass
       for (auto layer : m_layer) {
@@ -130,15 +130,15 @@ void Network::Fit(Eigen::MatrixXd x_train, Eigen::MatrixXd y_train, int epochs, 
 }
 
 
-double Network::Evaluate(const MatrixXd& x_test, const MatrixXd& y_test)
+double Network::Evaluate(const Mat& x_test, const Mat& y_test)
 {
   return this->m_loss->Compute(y_test, PredictBatch(x_test));
 }
 
 
-MatrixXd Network::PredictBatch(const MatrixXd& input_data)
+Mat Network::PredictBatch(const Mat& input_data)
 {
-  MatrixXd output = input_data;
+  Mat output = input_data;
   for (auto layer : m_layer) {
     output = layer->FeedForward(output);
   }
@@ -146,11 +146,11 @@ MatrixXd Network::PredictBatch(const MatrixXd& input_data)
 }
 
 
-vector<MatrixXd> Network::Predict(const MatrixXd& input_data)
+vector<Mat> Network::Predict(const Mat& input_data)
 {
-  MatrixXd output = PredictBatch(input_data);
+  Mat output = PredictBatch(input_data);
 
-  vector<MatrixXd> res;
+  vector<Mat> res;
   res.reserve(output.rows());
   for (int i = 0; i < output.rows(); i++) {
     res.push_back(output.row(i));
@@ -159,9 +159,9 @@ vector<MatrixXd> Network::Predict(const MatrixXd& input_data)
 }
 
 
-MatrixXd Network::Backward(const MatrixXd& output_grad, double learning_rate)
+Mat Network::Backward(const Mat& output_grad, double learning_rate)
 {
-  MatrixXd error = output_grad;
+  Mat error = output_grad;
   for (int k = (int)m_layer.size() - 1; k >= 0; k--) {
     error = m_layer[k]->BackPropagation(error, learning_rate);
   }
@@ -169,9 +169,9 @@ MatrixXd Network::Backward(const MatrixXd& output_grad, double learning_rate)
 }
 
 
-MatrixXd Network::InputGradient(const MatrixXd& output_grad)
+Mat Network::InputGradient(const Mat& output_grad)
 {
-  MatrixXd error = output_grad;
+  Mat error = output_grad;
   for (int k = (int)m_layer.size() - 1; k >= 0; k--) {
     error = m_layer[k]->InputGradient(error);
   }

@@ -38,6 +38,7 @@ using namespace Racer;
 //   run --bots N         number of scripted opponents (default 3)
 //   run --graphics low|medium|high   picture quality for this run (default: as set in the G menu)
 //   run --spectate       no player car: watch the bots (god view)
+//   run --ai             the trained model drives the player car (--model P; key I switches)
 //   run --check          physics, track, collision and RL-environment checks (exit code = failures)
 //   run --train N        train the TD3 driver for N decisions (--stage 1|2, --resume, --seed S,
 //                        --hidden H, --noise X, --demo N, --model P); keeps the best checkpoint
@@ -54,6 +55,12 @@ using namespace Racer;
 //       --smooth X  --saturation X                actor regularisation (td3.h)
 //   run --dagger N       imitate the scripted bot for N rounds (DAgger) from a fresh network ->
 //                        models/racer_base[_sN]; --dagger-steps N per round, --bot-skill X
+//       --teacher P          imitate model P instead of the bot (it keeps its own sensors)
+//   how the driver is wired (saved as <model>_spec; also for --train, --eval and the GUI):
+//       --sensors map|onboard   with track points ahead, or only what the car can measure
+//       --rate 20|40            decisions per second
+//       --steer linear|fine     steering scale, fine: more precise around the centre
+//       --train-every N      decisions per network update
 //   run --eval N         drive the saved model N tracks (standard + held-out), --laps L
 //   run --eval-bot N     the scripted bot through the same environment, for comparison
 // Keys are listed on screen (H hides the help).
@@ -501,19 +508,19 @@ int RunChecks()
     for (int e = 0; e < 20; e++) {
       env.Reset();
       for (int k = 0; k < 40; k++) {
-        Eigen::RowVectorXd o = env.Observe();
+        Neural::RowVec o = env.Observe();
         finite = finite && o.allFinite();
-        worst = std::max(worst, o.cwiseAbs().maxCoeff());
-        Eigen::RowVectorXd a(2);
+        worst = std::max(worst, (double)o.cwiseAbs().maxCoeff());
+        Neural::RowVec a(2);
         a << 0.3 * std::sin(k * 0.3), 0.5;
         RaceEnv::StepResult r = env.Step(a);
         if (r.terminal || r.truncated) break;
       }
     }
-    check(env.Observe().size() == kObservationSize && finite && worst <= 2.0,
+    check(env.Observe().size() == kMapObservation && finite && worst <= 2.0,
           "observation size 56, finite, |value| <= 2 (largest)", worst);
-    Controls c = ActionToControls(ControlsToAction(Controls{-0.4, 0, 0.7}));
-    check(std::fabs(c.steer + 0.4) < 1e-12 && c.throttle == 0 && std::fabs(c.brake - 0.7) < 1e-12,
+    Controls c = ActionToControls(ControlsToAction(Controls{-0.4, 0, 0.7}, cfg.driver), cfg.driver);
+    check(std::fabs(c.steer + 0.4) < 1e-6 && c.throttle == 0 && std::fabs(c.brake - 0.7) < 1e-6,
           "action <-> controls round trip (brake)", c.brake);
 
     // full throttle straight at the wall -> crash in stage 1
@@ -523,7 +530,7 @@ int RunChecks()
     crash.ResetOn(Track::Standard(), false);
     const TrackPoint &side = crash.world.track.points[30];
     crash.world.Place(0, side.pos, std::atan2(side.tangent.y, side.tangent.x) - kPi / 2);
-    Eigen::RowVectorXd full(2);
+    Neural::RowVec full(2);
     full << 0, 1;
     RaceEnv::StepResult r;
     for (int k = 0; k < 400 && !r.terminal; k++) r = crash.Step(full);
@@ -532,7 +539,7 @@ int RunChecks()
 
     // standing on the brake from the grid -> stuck
     crash.ResetOn(Track::Standard(), false);
-    Eigen::RowVectorXd hold(2);
+    Neural::RowVec hold(2);
     hold << 0, -1;
     r = RaceEnv::StepResult();
     for (int k = 0; k < 400 && !r.terminal; k++) r = crash.Step(hold);
@@ -549,7 +556,7 @@ int RunChecks()
     long steps = 0;
     auto t0 = std::chrono::steady_clock::now();
     for (r = RaceEnv::StepResult(); !r.terminal && !r.truncated; steps++) {
-      r = drive.Step(ControlsToAction(bot.Drive(drive.world, 0)));
+      r = drive.Step(ControlsToAction(bot.Drive(drive.world, 0), drive.cfg.driver));
       drive.Observe();
       ret += r.reward;
     }
@@ -559,7 +566,7 @@ int RunChecks()
     snprintf(what, sizeof what, "bot lap at 20 Hz without assists (%s, %.1f s), wall (N s)", r.reason, st.bestLap);
     check(st.lap >= 1, what, st.wallImpulseTotal);
     check(ret > 0.1 * drive.world.track.length * 0.9, "return of one lap (about 0.1 / m)", ret);
-    printf("       environment speed: %.0f decisions/s (%.0f x real time)\n", steps / secs, steps * kControlDt / secs);
+    printf("       environment speed: %.0f decisions/s (%.0f x real time)\n", steps / secs, steps * drive.cfg.driver.Dt() / secs);
 
     // recovery and mid-drift random starts stay inside the walls and cover both modes
     {
@@ -597,11 +604,11 @@ int RunChecks()
         (henv.world.cars[0].Speed() > 5 ? fast : stopped)++;
         gas += henv.pedals.out.throttle > 0;
         brake += henv.pedals.out.brake > 0;
-        Eigen::RowVectorXd o = henv.Observe();
-        visible = visible && o(46) == henv.pedals.out.throttle && o(47) == henv.pedals.out.brake;
+        Neural::RowVec o = henv.Observe();
+        visible = visible && std::fabs(o(46) - henv.pedals.out.throttle) < 1e-6 && std::fabs(o(47) - henv.pedals.out.brake) < 1e-6;
         if (henv.world.cars[0].Speed() > 5) {
           RaceEnv::StepResult hr;
-          for (int k = 0; k < 120 && !hr.terminal; k++) hr = henv.Step(ControlsToAction(hbot.Drive(henv.world, 0)));
+          for (int k = 0; k < 120 && !hr.terminal; k++) hr = henv.Step(ControlsToAction(hbot.Drive(henv.world, 0), hcfg.driver));
           crashed += hr.terminal;
         }
       }
@@ -650,6 +657,70 @@ int RunChecks()
       check(std::fabs(onStraight + 0.1) < 1e-9 && inCorner == 0, "steering and swaying on a straight is penalised", onStraight);
     }
 
+    // the on-board driver: its action scale inverts, nothing hidden is observed, the same drive
+    // earns the same reward at 40 Hz, and its spec survives a file
+    {
+      DriverSpec on;
+      bool parsed = on.Set("sensors", "onboard") && on.Set("rate", "40") && on.Set("steer", "fine") && !on.Set("rate", "37");
+      const std::string tmp = "bin/check_driver";
+      on.Save(tmp);
+      DriverSpec back = DriverSpec::Load(tmp), none = DriverSpec::Load(tmp + "_missing");
+      std::remove((tmp + "_spec").c_str());
+      check(parsed && back.onboard && back.fineSteer && back.substeps == 6 && !none.onboard && !none.fineSteer && none.substeps == 12,
+            "driver spec: saved, loaded, default without a file", back.substeps);
+      double worstSteer = 0;
+      for (double x = -1; x <= 1.0001; x += 0.05) worstSteer = std::max(worstSteer, std::fabs(on.SteerFromAction(on.ActionFromSteer(x)) - x));
+      check(worstSteer < 1e-9, "fine steering scale round trip (largest error)", worstSteer);
+
+      RaceEnvConfig ocfg = one;
+      ocfg.driver = on;
+      RaceEnv oenv(ocfg, 11);
+      double big = 0;
+      bool good = true;
+      for (int e = 0; e < 20; e++) {
+        oenv.Reset();
+        for (int k = 0; k < 60; k++) {
+          Neural::RowVec o = oenv.Observe();
+          good = good && o.allFinite() && o.size() == kOnboardObservation;
+          big = std::max(big, (double)o.cwiseAbs().maxCoeff());
+          Neural::RowVec a(2);
+          a << 0.4 * std::sin(k * 0.2), 0.5;
+          if (oenv.Step(a).terminal) break;
+          Neural::RowVec next = oenv.Observe();
+          good = good && next.tail(2) == a;
+        }
+      }
+      check(good && big <= 2.0, "on-board observation: size 44, finite, <= 2, ends with the last action", big);
+
+      SensorConfig sc = AiSensorConfig(on);
+      SensorReading sr = ReadSensors(oenv.world, 0, sc);
+      bool sorted = sr.angle.size() == 23 && sr.ahead.empty() && sr.far.empty();
+      for (int i = 1; i < 21; i++) sorted = sorted && sr.angle[i] < sr.angle[i - 1];
+      check(sorted, "on-board sensors: 21 + 2 rays, no track points", (double)sr.angle.size());
+
+      // the bot over the same 30 s at both rates, with every per-decision term switched on
+      auto drive30 = [&](const DriverSpec &d) {
+        RaceEnvConfig c = one;
+        c.stage = 2;
+        c.driver = d;
+        c.straightYaw = 0.2;
+        c.straightSteer = 5;
+        RaceEnv e(c, 1);
+        e.ResetOn(Track::Standard(), false);
+        BotDriver b;
+        double other = 0, all = 0;
+        while (e.Time() < 30) {
+          all += e.Step(ControlsToAction(b.Drive(e.world, 0), d)).reward;
+          for (auto &t : e.terms) if (t.first != "progress" && t.first != "drift") other += t.second;
+        }
+        return std::make_pair(all, other);
+      };
+      auto slow = drive30(DriverSpec()), fast = drive30(on);
+      check(std::fabs(fast.first - slow.first) < 0.03 * slow.first && std::fabs(fast.second - slow.second) < 0.25 * std::fabs(slow.second),
+            "30 s of the bot earn the same at 20 and 40 Hz (ratio)", fast.first / slow.first);
+      printf("       penalties %.2f at 20 Hz, %.2f at 40 Hz\n", slow.second, fast.second);
+    }
+
     // a model with fewer state values loads into a wider agent and acts the same
     {
       RL::Td3Config nc;
@@ -660,12 +731,12 @@ int RunChecks()
       nc.stateSize = 7;
       RL::Td3Agent wide(nc);
       bool loaded = wide.Load(tmp);
-      Eigen::RowVectorXd s4 = Neural::Core::RandomMatrix(1, 4, -1, 1), s7 = Neural::Core::RandomMatrix(1, 7, -1, 1);
+      Neural::RowVec s4 = Neural::Core::RandomMatrix(1, 4, -1, 1), s7 = Neural::Core::RandomMatrix(1, 7, -1, 1);
       s7.head(4) = s4;
-      Eigen::RowVectorXd a = narrow.Act(s4, false);
+      Neural::RowVec a = narrow.Act(s4, false);
       double diff = loaded ? (a - wide.Act(s7, false)).cwiseAbs().maxCoeff() + std::fabs(narrow.Q(s4, a) - wide.Q(s7, a)) : 1;
       for (const char *part : {"_actor", "_critic1", "_critic2"}) std::remove((tmp + part).c_str());
-      check(loaded && diff < 1e-12, "a 4-value model acts the same in a 7-value agent", diff);
+      check(loaded && diff < 1e-5, "a 4-value model acts the same in a 7-value agent", diff);
     }
 
     // actor regularisation frees a saturated actor (its Q gradient is ~0 there)
@@ -675,10 +746,10 @@ int RunChecks()
       tc.stateSize = 2; tc.actionSize = 1; tc.hidden = 16; tc.batchSize = 32; tc.warmup = 64;
       tc.actorSmooth = 0.1; tc.actorSaturation = 0.01;
       RL::Td3Agent a(tc);
-      Eigen::MatrixXd S = Neural::Core::RandomMatrix(256, 2, -1, 1);
-      Eigen::MatrixXd A = Eigen::MatrixXd::Constant(256, 1, 0.9999);
+      Neural::Mat S = Neural::Core::RandomMatrix(256, 2, -1, 1);
+      Neural::Mat A = Neural::Mat::Constant(256, 1, 0.9999);
       a.PretrainActor(S, A, 300, 3e-3, 32);
-      auto mean = [&]() { double m = 0; for (int i = 0; i < 64; i++) m += std::atanh(std::min(1 - 1e-12, std::fabs(a.Act(S.row(i), false)(0)))) / 64; return m; };
+      auto mean = [&]() { double m = 0; for (int i = 0; i < 64; i++) m += std::atanh(std::min(1 - 1e-7, (double)std::fabs(a.Act(S.row(i), false)(0)))) / 64; return m; };
       double before = mean();
       for (int i = 0; i < 256; i++) a.Remember({S.row(i), A.row(i), 0.0, S.row((i + 1) % 256), false});
       for (int i = 0; i < 1500; i++) a.Train();
@@ -705,7 +776,7 @@ int RunChecks()
         tc.stateSize = 3; tc.actionSize = 2; tc.hidden = 16; tc.batchSize = 32; tc.warmup = 64; tc.anchorWeight = weight;
         RL::Td3Agent a(tc);
         a.SetAnchor();
-        Eigen::MatrixXd S = Neural::Core::RandomMatrix(128, 3, -1, 1), A(128, 2);
+        Neural::Mat S = Neural::Core::RandomMatrix(128, 3, -1, 1), A(128, 2);
         for (int i = 0; i < 128; i++) {
           A.row(i) = a.Act(S.row(i), false);
           a.Remember({S.row(i), A.row(i), S(i, 0), S.row((i + 1) % 128), false});
@@ -904,29 +975,31 @@ int RunGui(const GuiOptions &opt)
   Telemetry telemetry;
   Trails trails;
   SensorConfig sensorCfg;
-  SensorConfig aiSensorCfg = AiSensorConfig();
   AiInfo noAi;
   AiInfo aiInfo;
   std::string modelPrefix = FindRacerModel(opt.model);
+  const DriverSpec aiSpec = opt.reward.Driver(modelPrefix);
+  const SensorConfig aiSensorCfg = AiSensorConfig(aiSpec);
   std::unique_ptr<RL::Td3Agent> aiAgent;
   std::string aiLabel;
   if (!opt.model.empty() && modelPrefix.empty()) {
     fprintf(stderr, "GUI: requested model %s_actor not found (AI disabled)\n", opt.model.c_str());
   }
   else if (!modelPrefix.empty()) {
-    auto agent = std::make_unique<RL::Td3Agent>(RacerTd3Config(opt.hidden, 0.0));
-    if (agent->Load(modelPrefix)) {
+    auto agent = std::make_unique<RL::Td3Agent>(RacerTd3Config(opt.hidden, 0.0, aiSpec));
+    if (LoadRacerAgent(*agent, modelPrefix, aiSpec)) {
       agent->randomWarmup = false;
       aiAgent = std::move(agent);
       size_t slash = modelPrefix.find_last_of("/\\");
       aiLabel = slash == std::string::npos ? modelPrefix : modelPrefix.substr(slash + 1);
-      printf("GUI loaded AI model: %s\n", modelPrefix.c_str());
+      printf("GUI loaded AI model: %s (%s)\n", modelPrefix.c_str(), aiSpec.Describe().c_str());
     }
   }
-  RaceEnvConfig aiRewardCfg = StageConfig(modelPrefix.find("_c2") != std::string::npos ? 2 : 1);
+  RaceEnvConfig aiRewardCfg = StageConfig(modelPrefix.find("_c1") != std::string::npos ? 1 : 2, aiSpec);
   opt.reward.Apply(aiRewardCfg);
   PedalRamp aiPedals;
   Controls aiTarget;
+  Neural::RowVec aiLastAction = Neural::RowVec::Zero(kActionSize);
   bool aiActive = false;
   bool savedTcs = true, savedAbs = true, savedRev = true;
   int aiSubstep = 0;
@@ -937,9 +1010,10 @@ int RunGui(const GuiOptions &opt)
 
   auto stepAiDecision = [&]() {
     SensorReading sr = ReadSensors(world, player, aiSensorCfg);
-    Eigen::RowVectorXd obs = BuildObservation(world, player, sr, aiSensorCfg, aiPedals.out);
-    Eigen::RowVectorXd act = aiAgent->Act(obs, false);
-    aiTarget = ActionToControls(act);
+    Neural::RowVec obs = BuildObservation(aiSpec, world, player, sr, aiSensorCfg, aiPedals.out, aiLastAction);
+    Neural::RowVec act = aiAgent->Act(obs, false);
+    aiTarget = ActionToControls(act, aiSpec);
+    aiLastAction = act;
     aiInfo.attached = true;
     aiInfo.name = aiLabel;
     aiInfo.observation.assign(obs.data(), obs.data() + obs.size());
@@ -961,6 +1035,7 @@ int RunGui(const GuiOptions &opt)
       pc.allowReverse = false;
       aiPedals.Reset();
       aiTarget = Controls();
+      aiLastAction.setZero();
       aiSubstep = 0;
       aiPrevSteer = 0.0;
       aiPrevPedal = 0.0;
@@ -1132,15 +1207,15 @@ int RunGui(const GuiOptions &opt)
     if (!paused && !(menu.open && opt.shot.empty())) {   // the arrow keys are the menu's while it is open
       accum += frame;
       while (accum >= kPhysicsDt) {
-        if (player >= 0 && aiActive && opt.shot.empty()) {
+        if (player >= 0 && aiActive) {
           if (aiSubstep == 0) stepAiDecision();
           controls[player] = aiPedals.Update(aiTarget, kPhysicsDt);
         }
         world.Step(controls);
-        if (player >= 0 && aiActive && opt.shot.empty()) {
+        if (player >= 0 && aiActive) {
           aiStepWall += world.status[player].wallImpulse;
           aiSubstep++;
-          if (aiSubstep >= kAiSubsteps) {
+          if (aiSubstep >= aiSpec.substeps) {
             double dp = world.status[player].progress - aiStepStartProgress;
             double pedal = aiTarget.brake > 0.01 ? -aiTarget.brake : aiTarget.throttle;
             aiInfo.reward = ComputeStepRewardTerms(world.cars[player], world.status[player], world.track,
@@ -1306,6 +1381,16 @@ int main(int argc, char **argv)
     else if (strcmp(argv[i], "--dagger") == 0 && i + 1 < argc) { mode = 4; count = atol(argv[++i]); }
     else if (strcmp(argv[i], "--dagger-steps") == 0 && i + 1 < argc) train.daggerSteps = std::max(100L, atol(argv[++i]));
     else if (strcmp(argv[i], "--bot-skill") == 0 && i + 1 < argc) train.botSkill = atof(argv[++i]);
+    else if (strcmp(argv[i], "--teacher") == 0 && i + 1 < argc) train.teacher = argv[++i];
+    else if ((strcmp(argv[i], "--sensors") == 0 || strcmp(argv[i], "--rate") == 0 || strcmp(argv[i], "--steer") == 0) && i + 1 < argc) {
+      const char *key = argv[i] + 2, *value = argv[++i];
+      if (!DriverSpec().Set(key, value)) {
+        fprintf(stderr, "--%s %s: expected --sensors map|onboard, --rate 20|40|..., --steer linear|fine\n", key, value);
+        return 1;
+      }
+      train.driver.push_back({key, value});
+    }
+    else if (strcmp(argv[i], "--train-every") == 0 && i + 1 < argc) train.trainEvery = std::max(1, atoi(argv[++i]));
     else if (strcmp(argv[i], "--laps") == 0 && i + 1 < argc) laps = atoi(argv[++i]);
     else if (strcmp(argv[i], "--stage") == 0 && i + 1 < argc) train.stage = atoi(argv[++i]);
     else if (strcmp(argv[i], "--resume") == 0) train.resume = true;

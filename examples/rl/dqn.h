@@ -18,10 +18,10 @@ namespace RL
 {
   struct Experience
   {
-    Eigen::RowVectorXd state;
+    Neural::RowVec state;
     int action;
     double reward;
-    Eigen::RowVectorXd next_state;
+    Neural::RowVec next_state;
     bool terminal;   // true end of the episode: no bootstrapping from next_state
   };
 
@@ -61,7 +61,7 @@ namespace RL
 
     const DqnConfig &Config() const { return m_cfg; }
 
-    int Act(const Eigen::RowVectorXd &state, bool greedy)
+    int Act(const Neural::RowVec &state, bool greedy)
     {
       if (!greedy && std::uniform_real_distribution<>(0, 1)(Neural::Core::Rng()) < epsilon) {
         return std::uniform_int_distribution<>(0, m_cfg.actionCount - 1)(Neural::Core::Rng());
@@ -71,7 +71,7 @@ namespace RL
       return (int)best;
     }
 
-    Eigen::RowVectorXd QValues(const Eigen::RowVectorXd &state) { return m_online->PredictBatch(state).row(0); }
+    Neural::RowVec QValues(const Neural::RowVec &state) { return m_online->PredictBatch(state).row(0); }
 
     void Remember(const Experience &exp) { m_buffer.Add(exp); }
 
@@ -82,7 +82,7 @@ namespace RL
 
       const int n = m_cfg.batchSize;
       std::vector<const Experience*> batch(n);
-      Eigen::MatrixXd states(n, m_cfg.stateSize), next_states(n, m_cfg.stateSize);
+      Neural::Mat states(n, m_cfg.stateSize), next_states(n, m_cfg.stateSize);
       for (int i = 0; i < n; i++) {
         batch[i] = &m_buffer.Sample();
         states.row(i) = batch[i]->state;
@@ -91,9 +91,9 @@ namespace RL
 
       // Targets equal current predictions except for the action taken, so only
       // that output receives a gradient.
-      Eigen::MatrixXd targets = m_online->PredictBatch(states);
-      Eigen::MatrixXd next_online = m_online->PredictBatch(next_states);
-      Eigen::MatrixXd next_target = m_target->PredictBatch(next_states);
+      Neural::Mat targets = m_online->PredictBatch(states);
+      Neural::Mat next_online = m_online->PredictBatch(next_states);
+      Neural::Mat next_target = m_target->PredictBatch(next_states);
 
       for (int i = 0; i < n; i++) {
         double y = batch[i]->reward;

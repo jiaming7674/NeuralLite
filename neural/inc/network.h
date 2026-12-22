@@ -29,22 +29,22 @@ namespace Neural
       void UseOptimizer(Optimizer* optimizer);
 
       // x_train / y_train: one sample per row. learning_rate is used by every optimizer.
-      void Fit(Eigen::MatrixXd x_train, Eigen::MatrixXd y_train, int epochs, double learning_rate, int batch_size, int verbose = 1);
+      void Fit(Mat x_train, Mat y_train, int epochs, double learning_rate, int batch_size, int verbose = 1);
       // Mean loss over a test set (no parameter updates).
-      double Evaluate(const Eigen::MatrixXd& x_test, const Eigen::MatrixXd& y_test);
+      double Evaluate(const Mat& x_test, const Mat& y_test);
 
       // Forward pass for a whole matrix at once: returns samples x outputs.
       // Layers keep this pass's inputs, so Backward / InputGradient can follow it.
-      Eigen::MatrixXd PredictBatch(const Eigen::MatrixXd& input_data);
+      Mat PredictBatch(const Mat& input_data);
       // Same, split into one 1 x outputs matrix per sample.
-      std::vector<Eigen::MatrixXd> Predict(const Eigen::MatrixXd& input_data);
+      std::vector<Mat> Predict(const Mat& input_data);
 
       // Back-propagates dL/d(output) for the last PredictBatch, updating every layer's
       // parameters with learning_rate. Returns dL/d(input). Use it to train with a
       // gradient that doesn't come from the attached Loss (e.g. a policy gradient).
-      Eigen::MatrixXd Backward(const Eigen::MatrixXd& output_grad, double learning_rate);
+      Mat Backward(const Mat& output_grad, double learning_rate);
       // dL/d(input) for the last PredictBatch; parameters and optimizer state are untouched.
-      Eigen::MatrixXd InputGradient(const Eigen::MatrixXd& output_grad);
+      Mat InputGradient(const Mat& output_grad);
 
       const std::vector<double>& History() const { return m_error; }
 

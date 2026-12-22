@@ -16,7 +16,7 @@
 #include <cmath>
 #include <random>
 #include <vector>
-#include <Eigen/Dense>
+#include "types.h"
 #include "physics.h"
 
 class WalkerEnv
@@ -172,7 +172,7 @@ public:
     for (Physics::Body &b : world.bodies) b.pos.y -= lowest;
 
     m_lastX = TorsoX();
-    m_prevAction = Eigen::RowVectorXd::Zero(ActionSize());
+    m_prevAction = Neural::RowVec::Zero(ActionSize());
     steps = 0;
   }
 
@@ -181,10 +181,10 @@ public:
   // Torso height above the ground directly below it.
   double TorsoClearance() const { return Torso().pos.y - world.terrain.Height(Torso().pos.x); }
 
-  Eigen::RowVectorXd Observe() const
+  Neural::RowVec Observe() const
   {
     const Physics::Body &t = Torso();
-    Eigen::RowVectorXd s(ObservationSize());
+    Neural::RowVec s(ObservationSize());
     int k = 0;
     s(k++) = (TorsoClearance() - 1.2) / 0.3;
     s(k++) = t.angle;
@@ -220,7 +220,7 @@ public:
 
   // action: ActionSize() motor commands in [-1, 1]: hip, knee, ankle per leg, then
   // shoulder, elbow per arm (humanoid).
-  StepResult Step(const Eigen::RowVectorXd &action)
+  StepResult Step(const Neural::RowVec &action)
   {
     for (int i = 0; i < substeps; i++) {
       for (size_t j = 0; j < m_joints.size(); j++) world.Motor(m_joints[j], action(j));
@@ -269,19 +269,19 @@ public:
     return r;
   }
 
-  Eigen::RowVectorXd MirrorAction(const Eigen::RowVectorXd &a) const
+  Neural::RowVec MirrorAction(const Neural::RowVec &a) const
   {
     if (!Humanoid()) return a;
-    Eigen::RowVectorXd m = a;
+    Neural::RowVec m = a;
     m.segment(0, 3).swap(m.segment(3, 3));
     m.segment(6, 2).swap(m.segment(8, 2));
     return m;
   }
 
-  Eigen::RowVectorXd MirrorObservation(const Eigen::RowVectorXd &s) const
+  Neural::RowVec MirrorObservation(const Neural::RowVec &s) const
   {
     if (!Humanoid()) return s;
-    Eigen::RowVectorXd m = s;
+    Neural::RowVec m = s;
     m.segment(5, 6).swap(m.segment(11, 6));
     m.segment(17, 4).swap(m.segment(21, 4));
     std::swap(m(25), m(26));
@@ -351,7 +351,7 @@ private:
   double m_lastX = 0;
   double m_phaseOffset = 0.0;
   bool m_flipStart = false;
-  Eigen::RowVectorXd m_prevAction;
+  Neural::RowVec m_prevAction;
 
   int AddBody(double angle, const Segment &seg, Side sd)
   {

@@ -1,4 +1,6 @@
 // Unit tests for the neural/ library.  Build and run: make MAIN=tests && ./run.exe
+// This builds the library in double precision, which finite differences need. The programs use
+// single precision: make MAIN=tests PRECISION=float runs everything but the gradient checks on it.
 // Exit code is the number of failed checks (0 = all passed).
 #include <cstdio>
 #include <cmath>
@@ -15,6 +17,9 @@ using namespace Neural;
 static int g_checks = 0;
 static int g_failed = 0;
 
+static const bool kDouble = sizeof(Scalar) == sizeof(double);
+static const double kRounding = kDouble ? 1e-12 : 1e-5;   // relative error left by rounding alone
+
 #define CHECK(cond, ...)                                                   \
   do {                                                                     \
     g_checks++;                                                            \
@@ -27,17 +32,17 @@ static int g_failed = 0;
   } while (0)
 
 // Relative difference between two matrices (scale-aware, safe near zero).
-static double RelError(const MatrixXd& a, const MatrixXd& b)
+static double RelError(const Mat& a, const Mat& b)
 {
   double num = (a - b).cwiseAbs().maxCoeff();
-  double den = max(1e-8, max(a.cwiseAbs().maxCoeff(), b.cwiseAbs().maxCoeff()));
+  double den = max(1e-8, (double)max(a.cwiseAbs().maxCoeff(), b.cwiseAbs().maxCoeff()));
   return num / den;
 }
 
 // Central-difference gradient of a scalar function f with respect to every entry of x.
-static MatrixXd NumericGrad(MatrixXd x, const function<double(const MatrixXd&)>& f, double eps = 1e-6)
+static Mat NumericGrad(Mat x, const function<double(const Mat&)>& f, double eps = 1e-6)
 {
-  MatrixXd grad(x.rows(), x.cols());
+  Mat grad(x.rows(), x.cols());
   for (int i = 0; i < x.rows(); i++) {
     for (int j = 0; j < x.cols(); j++) {
       double orig = x(i, j);
@@ -51,10 +56,10 @@ static MatrixXd NumericGrad(MatrixXd x, const function<double(const MatrixXd&)>&
 }
 
 // Random matrix whose entries stay away from 0, so ReLU-style kinks don't break finite differences.
-static MatrixXd RandomAwayFromZero(int rows, int cols)
+static Mat RandomAwayFromZero(int rows, int cols)
 {
-  MatrixXd m = Core::RandomMatrix(rows, cols, 0.1, 2.0);
-  MatrixXd sign = Core::RandomMatrix(rows, cols, -1.0, 1.0);
+  Mat m = Core::RandomMatrix(rows, cols, 0.1, 2.0);
+  Mat sign = Core::RandomMatrix(rows, cols, -1.0, 1.0);
   return (sign.array() < 0).select(-m, m);
 }
 
@@ -84,11 +89,11 @@ static void TestActivationGradients()
   for (ActivationType t : kActivations) {
     if (t == ActivationType::NONE) continue;
     Activation *a = CreateActivation(t);
-    MatrixXd x = RandomAwayFromZero(3, 4);
-    MatrixXd g = Core::RandomMatrix(3, 4, -1, 1);
+    Mat x = RandomAwayFromZero(3, 4);
+    Mat g = Core::RandomMatrix(3, 4, -1, 1);
 
-    MatrixXd analytic = a->Backward(x, g);
-    MatrixXd numeric = NumericGrad(x, [&](const MatrixXd& xx) {
+    Mat analytic = a->Backward(x, g);
+    Mat numeric = NumericGrad(x, [&](const Mat& xx) {
       return (a->Compute(xx).array() * g.array()).sum();
     });
     double err = RelError(analytic, numeric);
@@ -105,35 +110,35 @@ static void TestFcLayerGradients()
   for (ActivationType t : kActivations) {
     Fc_Layer layer(4, 3, t);
     layer.SetBias(Core::RandomMatrix(1, 3, -0.5, 0.5));
-    MatrixXd x = RandomAwayFromZero(5, 4);
-    MatrixXd g = Core::RandomMatrix(5, 3, -1, 1);
-    MatrixXd W0 = layer.Weights(), b0 = layer.Bias();
+    Mat x = RandomAwayFromZero(5, 4);
+    Mat g = Core::RandomMatrix(5, 3, -1, 1);
+    Mat W0 = layer.Weights(), b0 = layer.Bias();
 
-    auto loss_x = [&](const MatrixXd& xx) {
+    auto loss_x = [&](const Mat& xx) {
       return (layer.FeedForward(xx).array() * g.array()).sum();
     };
-    auto loss_w = [&](const MatrixXd& w) {
+    auto loss_w = [&](const Mat& w) {
       layer.SetWeights(w);
       double l = (layer.FeedForward(x).array() * g.array()).sum();
       layer.SetWeights(W0);
       return l;
     };
-    auto loss_b = [&](const MatrixXd& b) {
+    auto loss_b = [&](const Mat& b) {
       layer.SetBias(b);
       double l = (layer.FeedForward(x).array() * g.array()).sum();
       layer.SetBias(b0);
       return l;
     };
 
-    MatrixXd num_x = NumericGrad(x, loss_x);
-    MatrixXd num_w = NumericGrad(W0, loss_w);
-    MatrixXd num_b = NumericGrad(b0, loss_b);
+    Mat num_x = NumericGrad(x, loss_x);
+    Mat num_w = NumericGrad(W0, loss_w);
+    Mat num_b = NumericGrad(b0, loss_b);
 
     // Default optimizer is plain SGD: with lr = 1 the parameter change equals the gradient.
     layer.FeedForward(x);
-    MatrixXd ana_x = layer.BackPropagation(g, 1.0);
-    MatrixXd ana_w = W0 - layer.Weights();
-    MatrixXd ana_b = b0 - layer.Bias();
+    Mat ana_x = layer.BackPropagation(g, 1.0);
+    Mat ana_w = W0 - layer.Weights();
+    Mat ana_b = b0 - layer.Bias();
 
     const char* name = ActivationName(t);
     CHECK(RelError(ana_x, num_x) < 1e-6, "%s input grad rel error %g", name, RelError(ana_x, num_x));
@@ -143,7 +148,7 @@ static void TestFcLayerGradients()
 
   // lr = 0 must leave the parameters untouched.
   Fc_Layer layer(3, 2, ActivationType::TANH);
-  MatrixXd W0 = layer.Weights();
+  Mat W0 = layer.Weights();
   layer.FeedForward(Core::RandomMatrix(4, 3, -1, 1));
   layer.BackPropagation(Core::RandomMatrix(4, 2, -1, 1), 0.0);
   CHECK(layer.Weights() == W0, "SGD with lr=0 changed the weights");
@@ -160,13 +165,13 @@ static void TestNetworkGradient()
   net.Add(new Activation_Layer(ActivationType::SIGMOID));
   net.Add(new Fc_Layer(6, 2, ActivationType::NONE));
 
-  MatrixXd x = Core::RandomMatrix(8, 3, -1, 1);
-  MatrixXd y = Core::RandomMatrix(8, 2, -1, 1);
+  Mat x = Core::RandomMatrix(8, 3, -1, 1);
+  Mat y = Core::RandomMatrix(8, 2, -1, 1);
 
   Fc_Layer* first = dynamic_cast<Fc_Layer*>(net.GetLayer(0));
-  MatrixXd W0 = first->Weights();
+  Mat W0 = first->Weights();
 
-  MatrixXd numeric = NumericGrad(W0, [&](const MatrixXd& w) {
+  Mat numeric = NumericGrad(W0, [&](const Mat& w) {
     first->SetWeights(w);
     double l = net.Evaluate(x, y);
     first->SetWeights(W0);
@@ -175,7 +180,7 @@ static void TestNetworkGradient()
 
   // Batch = all samples, so the row shuffle inside Fit doesn't change the gradient.
   net.Fit(x, y, 1, 1.0, (int)x.rows(), 0);
-  MatrixXd analytic = W0 - first->Weights();
+  Mat analytic = W0 - first->Weights();
 
   double err = RelError(analytic, numeric);
   CHECK(err < 1e-6, "first-layer weight grad rel error %g", err);
@@ -194,9 +199,9 @@ static Network* BuildNet()
 
 
 // Random one-hot labels: rows x classes.
-static MatrixXd RandomOneHot(int rows, int classes)
+static Mat RandomOneHot(int rows, int classes)
 {
-  MatrixXd y = MatrixXd::Zero(rows, classes);
+  Mat y = Mat::Zero(rows, classes);
   for (int i = 0; i < rows; i++) {
     y(i, std::uniform_int_distribution<int>(0, classes - 1)(Core::Rng())) = 1.0;
   }
@@ -209,37 +214,37 @@ static MatrixXd RandomOneHot(int rows, int classes)
 static void TestLossGradients()
 {
   printf("[loss gradients]\n");
-  MatrixXd y = RandomOneHot(6, 4);
-  MatrixXd y_soft = Core::RandomMatrix(6, 4, -1, 1);   // MSE targets need not be one-hot
-  MatrixXd logits = Core::RandomMatrix(6, 4, -2, 2);
-  MatrixXd probs = Softmax().Compute(logits);
+  Mat y = RandomOneHot(6, 4);
+  Mat y_soft = Core::RandomMatrix(6, 4, -1, 1);   // MSE targets need not be one-hot
+  Mat logits = Core::RandomMatrix(6, 4, -2, 2);
+  Mat probs = Softmax().Compute(logits);
 
-  struct Case { const char* name; Loss* loss; MatrixXd target; MatrixXd pred; };
+  struct Case { const char* name; Loss* loss; Mat target; Mat pred; };
   Case cases[] = {
     { "Mse", new Mse(), y_soft, logits },
     { "CrossEntropy", new CrossEntropy(), y, probs },
     { "SoftmaxCrossEntropy", new SoftmaxCrossEntropy(), y, logits },
   };
   for (Case& c : cases) {
-    MatrixXd analytic = c.loss->ComputeDerivative(c.target, c.pred);
-    MatrixXd numeric = NumericGrad(c.pred, [&](const MatrixXd& p) { return c.loss->Compute(c.target, p); });
+    Mat analytic = c.loss->ComputeDerivative(c.target, c.pred);
+    Mat numeric = NumericGrad(c.pred, [&](const Mat& p) { return c.loss->Compute(c.target, p); });
     double err = RelError(analytic, numeric);
-    CHECK(err < 1e-6, "%s rel error %g", c.name, err);
+    if (kDouble) CHECK(err < 1e-6, "%s rel error %g", c.name, err);
     delete c.loss;
   }
 
   CrossEntropy ce;
   SoftmaxCrossEntropy sce;
   double diff = fabs(ce.Compute(y, probs) - sce.Compute(y, logits));
-  CHECK(diff < 1e-12, "fused loss differs by %g", diff);
+  CHECK(diff < kRounding, "fused loss differs by %g", diff);
 
   // Back-propagating CrossEntropy through Softmax gives the fused gradient.
-  MatrixXd through = Softmax().Backward(logits, ce.ComputeDerivative(y, probs));
+  Mat through = Softmax().Backward(logits, ce.ComputeDerivative(y, probs));
   double gerr = RelError(through, sce.ComputeDerivative(y, logits));
-  CHECK(gerr < 1e-9, "softmax+CE gradient vs fused rel error %g", gerr);
+  CHECK(gerr < (kDouble ? 1e-9 : 1e-4), "softmax+CE gradient vs fused rel error %g", gerr);
 
   // Huge logits must not overflow.
-  MatrixXd big = logits * 1000;
+  Mat big = logits * 1000;
   double l = sce.Compute(y, big);
   CHECK(std::isfinite(l) && sce.ComputeDerivative(y, big).allFinite(), "fused loss overflowed: %g", l);
 }
@@ -251,8 +256,8 @@ static void TestSaveLoad()
   printf("[save / load]\n");
   const char* path = "tests_model.tmp";
   Network* net = BuildNet();
-  MatrixXd x = Core::RandomMatrix(6, 2, -2, 2);
-  MatrixXd before = net->PredictBatch(x);
+  Mat x = Core::RandomMatrix(6, 2, -2, 2);
+  Mat before = net->PredictBatch(x);
   net->SaveModel(path);
 
   Network* loaded = Network::LoadModel(path);
@@ -278,16 +283,52 @@ static void TestSaveLoad()
 }
 
 
+// Files hold doubles in either build, so models saved before single precision still load:
+// magic, layer count, tag, activation, then the shapes and values of weights and bias.
+static void TestModelFormat()
+{
+  printf("[model file format]\n");
+  const char* path = "tests_model.tmp";
+  Network net;
+  net.Add(new Fc_Layer(2, 3, ActivationType::TANH));
+  net.SaveModel(path);
+  CHECK(std::filesystem::file_size(path) == 4 * sizeof(int) + 4 * sizeof(int) + 9 * sizeof(double),
+        "file size %d", (int)std::filesystem::file_size(path));
+  remove(path);
+}
+
+
+// A saturated tanh still passes on some gradient, and the moments of a weight without
+// gradient end at zero instead of lingering as (slow) denormal numbers.
+static void TestSmallNumbers()
+{
+  printf("[saturation / denormals]\n");
+  Mat z(1, 2), g = Mat::Ones(1, 2);
+  z << 30, -30;
+  CHECK(Tanh().Backward(z, g).minCoeff() > 0, "a saturated tanh blocks the gradient");
+
+  Adam adam;
+  Mat w = Mat::Ones(1, 1), b = Mat::Ones(1, 1), one = Mat::Ones(1, 1), zero = Mat::Zero(1, 1);
+  adam.Update(w, one, b, one, 0.001);
+  for (int i = 0; i < 20000; i++) adam.Update(w, zero, b, zero, 0.001);
+  Mat before = w;
+  adam.Update(w, zero, b, zero, 0.001);
+  CHECK(w == before && std::isfinite(w(0, 0)), "still moving without a gradient");
+  volatile double tiny = 1e-310;
+  CHECK(tiny * 0.5 > 0, "Adam left flush-to-zero on for the rest of the program");
+}
+
+
 // Trains a small network from a given seed and returns the first layer's weights.
-static MatrixXd TrainWithSeed(unsigned seed)
+static Mat TrainWithSeed(unsigned seed)
 {
   Core::Seed(seed);
   Network* net = BuildNet();
   net->UseOptimizer(new Adam());
-  MatrixXd x = Core::RandomMatrix(16, 2, -1, 1);
-  MatrixXd y = Core::RandomMatrix(16, 3, 0, 1);
+  Mat x = Core::RandomMatrix(16, 2, -1, 1);
+  Mat y = Core::RandomMatrix(16, 3, 0, 1);
   net->Fit(x, y, 20, 0.01, 4, 0);
-  MatrixXd w = dynamic_cast<Fc_Layer*>(net->GetLayer(0))->Weights();
+  Mat w = dynamic_cast<Fc_Layer*>(net->GetLayer(0))->Weights();
   delete net;
   return w;
 }
@@ -297,9 +338,9 @@ static MatrixXd TrainWithSeed(unsigned seed)
 static void TestReproducibility()
 {
   printf("[reproducibility]\n");
-  MatrixXd a = TrainWithSeed(42);
-  MatrixXd b = TrainWithSeed(42);
-  MatrixXd c = TrainWithSeed(43);
+  Mat a = TrainWithSeed(42);
+  Mat b = TrainWithSeed(42);
+  Mat c = TrainWithSeed(43);
   CHECK(a == b, "same seed gave different weights");
   CHECK(a != c, "different seeds gave identical weights");
 }
@@ -311,9 +352,9 @@ static void TestPredictAndCopy()
   printf("[predict / copy parameters]\n");
   Network* a = BuildNet();
   Network* b = BuildNet();
-  MatrixXd x = Core::RandomMatrix(5, 2, -1, 1);
+  Mat x = Core::RandomMatrix(5, 2, -1, 1);
 
-  MatrixXd batch = a->PredictBatch(x);
+  Mat batch = a->PredictBatch(x);
   auto rows = a->Predict(x);
   bool same = rows.size() == (size_t)batch.rows();
   for (size_t i = 0; same && i < rows.size(); i++) {
@@ -333,18 +374,18 @@ static void TestPredictAndCopy()
 static void TestExternalGradientApi()
 {
   printf("[backward / input gradient / soft update]\n");
-  MatrixXd x = Core::RandomMatrix(6, 2, -1, 1);
-  MatrixXd y = Core::RandomMatrix(6, 3, 0, 1);
+  Mat x = Core::RandomMatrix(6, 2, -1, 1);
+  Mat y = Core::RandomMatrix(6, 3, 0, 1);
 
   // InputGradient matches finite differences of L = sum(g .* net(x)).
   Network* net = BuildNet();
-  MatrixXd g = Core::RandomMatrix(6, 3, -1, 1);
-  MatrixXd numeric = NumericGrad(x, [&](const MatrixXd& xx) {
+  Mat g = Core::RandomMatrix(6, 3, -1, 1);
+  Mat numeric = NumericGrad(x, [&](const Mat& xx) {
     return (net->PredictBatch(xx).array() * g.array()).sum();
   });
   net->PredictBatch(x);
-  MatrixXd analytic = net->InputGradient(g);
-  CHECK(RelError(analytic, numeric) < 1e-6, "InputGradient rel error %g", RelError(analytic, numeric));
+  Mat analytic = net->InputGradient(g);
+  if (kDouble) CHECK(RelError(analytic, numeric) < 1e-6, "InputGradient rel error %g", RelError(analytic, numeric));
 
   // InputGradient leaves parameters and Adam state alone: a twin network that never
   // called it trains identically afterwards.
@@ -367,22 +408,22 @@ static void TestExternalGradientApi()
   Network* d = BuildNet();
   d->CopyParametersFrom(*c);
   Mse mse;
-  MatrixXd out = c->PredictBatch(x);
+  Mat out = c->PredictBatch(x);
   c->Backward(mse.ComputeDerivative(y, out), 0.1);
   d->Fit(x, y, 1, 0.1, 6, 0);
   double err = RelError(c->PredictBatch(x), d->PredictBatch(x));
-  CHECK(err < 1e-12, "Backward vs Fit rel error %g", err);
+  CHECK(err < kRounding, "Backward vs Fit rel error %g", err);
 
   // SoftUpdateFrom: tau = 0 keeps, tau = 1 copies, tau = 0.25 interpolates.
   Network* src = BuildNet();
   Network* dst = BuildNet();
-  MatrixXd w_src = dynamic_cast<Fc_Layer*>(src->GetLayer(0))->Weights();
-  MatrixXd w_dst = dynamic_cast<Fc_Layer*>(dst->GetLayer(0))->Weights();
+  Mat w_src = dynamic_cast<Fc_Layer*>(src->GetLayer(0))->Weights();
+  Mat w_dst = dynamic_cast<Fc_Layer*>(dst->GetLayer(0))->Weights();
   dst->SoftUpdateFrom(*src, 0.0);
   CHECK(dynamic_cast<Fc_Layer*>(dst->GetLayer(0))->Weights() == w_dst, "tau=0 changed weights");
   dst->SoftUpdateFrom(*src, 0.25);
-  MatrixXd expect = 0.25 * w_src + 0.75 * w_dst;
-  CHECK(RelError(dynamic_cast<Fc_Layer*>(dst->GetLayer(0))->Weights(), expect) < 1e-12, "tau=0.25 wrong");
+  Mat expect = Scalar(0.25) * w_src + Scalar(0.75) * w_dst;
+  CHECK(RelError(dynamic_cast<Fc_Layer*>(dst->GetLayer(0))->Weights(), expect) < kRounding, "tau=0.25 wrong");
   dst->SoftUpdateFrom(*src, 1.0);
   CHECK(dst->PredictBatch(x) == src->PredictBatch(x), "tau=1 did not copy");
 
@@ -395,7 +436,7 @@ static void TestXorConverges()
 {
   printf("[xor convergence]\n");
   Core::Seed(1);
-  MatrixXd x(4, 2), y(4, 1);
+  Mat x(4, 2), y(4, 1);
   x << 0, 0, 0, 1, 1, 0, 1, 1;
   y << 0, 1, 1, 0;
 
@@ -415,16 +456,20 @@ static void TestXorConverges()
 int main()
 {
   Core::Seed(12345);
-  TestActivationGradients();
-  TestFcLayerGradients();
-  TestNetworkGradient();
+  if (kDouble) {
+    TestActivationGradients();
+    TestFcLayerGradients();
+    TestNetworkGradient();
+  }
   TestLossGradients();
   TestSaveLoad();
+  TestModelFormat();
+  TestSmallNumbers();
   TestReproducibility();
   TestPredictAndCopy();
   TestExternalGradientApi();
   TestXorConverges();
 
-  printf("\n%d checks, %d failed\n", g_checks, g_failed);
+  printf("\n%s precision: %d checks, %d failed\n", kDouble ? "double" : "single", g_checks, g_failed);
   return g_failed;
 }

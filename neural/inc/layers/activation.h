@@ -1,7 +1,7 @@
 #ifndef __ACTIVATION_H__
 #define __ACTIVATION_H__
 
-#include <Eigen/Dense>
+#include "types.h"
 #include <cmath>
 
 
@@ -17,16 +17,16 @@ namespace Neural
       Activation() {};
       virtual ~Activation() {}
 
-      virtual Eigen::MatrixXd Compute(const Eigen::MatrixXd& x) = 0;
+      virtual Mat Compute(const Mat& x) = 0;
       // Element-wise derivative f'(x). Only meaningful for element-wise activations.
-      virtual Eigen::MatrixXd ComputeDerivative(const Eigen::MatrixXd& x) = 0;
+      virtual Mat ComputeDerivative(const Mat& x) = 0;
 
       /**
        * Back-propagate through the activation: given x (the pre-activation input)
        * and dL/df(x), return dL/dx. Element-wise activations use f'(x) * grad;
        * activations that mix elements (Softmax) override this with the full Jacobian.
        */
-      virtual Eigen::MatrixXd Backward(const Eigen::MatrixXd& x, const Eigen::MatrixXd& grad) {
+      virtual Mat Backward(const Mat& x, const Mat& grad) {
         return ComputeDerivative(x).array() * grad.array();
       }
 
@@ -44,12 +44,12 @@ namespace Neural
         m_type = ActivationType::SIGMOID;
       };
 
-      virtual Eigen::MatrixXd Compute(const Eigen::MatrixXd& x) {
+      virtual Mat Compute(const Mat& x) {
         return 1.0 / (1.0 + (-x.array()).exp());
       }
 
-      virtual Eigen::MatrixXd ComputeDerivative(const Eigen::MatrixXd& x) {
-        Eigen::MatrixXd s = Compute(x);
+      virtual Mat ComputeDerivative(const Mat& x) {
+        Mat s = Compute(x);
         return s.array() * (1 - s.array());
       }
   };
@@ -60,48 +60,48 @@ namespace Neural
         m_type = ActivationType::RELU;
       };
 
-      virtual Eigen::MatrixXd Compute(const Eigen::MatrixXd& x) {
+      virtual Mat Compute(const Mat& x) {
         return x.array().max(0);
       }
 
-      virtual Eigen::MatrixXd ComputeDerivative(const Eigen::MatrixXd& x) {
-        return (x.array() > 0).cast<double>();
+      virtual Mat ComputeDerivative(const Mat& x) {
+        return (x.array() > 0).cast<Scalar>();
       }
   };
 
   class LeakyReLU : public Activation {
     private:
-      double alpha;
+      Scalar alpha;
 
     public:
-      LeakyReLU(double alpha = 0.01) : alpha(alpha) {
+      LeakyReLU(double alpha = 0.01) : alpha((Scalar)alpha) {
         m_type = ActivationType::LEAKY_RELU;
       };
 
-      virtual Eigen::MatrixXd Compute(const Eigen::MatrixXd& x) {
+      virtual Mat Compute(const Mat& x) {
         return (x.array() < 0).select(alpha * x.array(), x.array());
       }
 
-      virtual Eigen::MatrixXd ComputeDerivative(const Eigen::MatrixXd& x) {
-        return (x.array() < 0).select(Eigen::MatrixXd::Constant(x.rows(), x.cols(), alpha), Eigen::MatrixXd::Constant(x.rows(), x.cols(), 1.0));
+      virtual Mat ComputeDerivative(const Mat& x) {
+        return (x.array() < 0).select(Mat::Constant(x.rows(), x.cols(), alpha), Mat::Constant(x.rows(), x.cols(), 1.0));
       }
   };
 
   class ELU : public Activation {
     private:
-      double alpha;
+      Scalar alpha;
 
     public:
-      ELU(double alpha = 1.0) : alpha(alpha) {
+      ELU(double alpha = 1.0) : alpha((Scalar)alpha) {
         m_type = ActivationType::ELU;
       };
 
-      virtual Eigen::MatrixXd Compute(const Eigen::MatrixXd& x) {
+      virtual Mat Compute(const Mat& x) {
         return (x.array() < 0).select(alpha * (x.array().exp() - 1), x.array());
       }
 
-      virtual Eigen::MatrixXd ComputeDerivative(const Eigen::MatrixXd& x) {
-        return (x.array() < 0).select(alpha * x.array().exp(), Eigen::MatrixXd::Constant(x.rows(), x.cols(), 1.0));
+      virtual Mat ComputeDerivative(const Mat& x) {
+        return (x.array() < 0).select(alpha * x.array().exp(), Mat::Constant(x.rows(), x.cols(), 1.0));
       }
   };
 
@@ -111,12 +111,14 @@ namespace Neural
         m_type = ActivationType::TANH;
       };
 
-      virtual Eigen::MatrixXd Compute(const Eigen::MatrixXd& x) {
+      virtual Mat Compute(const Mat& x) {
         return x.array().tanh();
       }
 
-      virtual Eigen::MatrixXd ComputeDerivative(const Eigen::MatrixXd& x) {
-        return 1-x.array().tanh().pow(2);
+      virtual Mat ComputeDerivative(const Mat& x) {
+        // Not below epsilon: a saturated output rounds to exactly 1, and a slope of 0 would
+        // cut it off from every gradient, including one meant to pull it back.
+        return (1 - x.array().tanh().square()).max(Eigen::NumTraits<Scalar>::epsilon());
       }
   };
 
@@ -127,23 +129,23 @@ namespace Neural
         m_type = ActivationType::SOFTMAX;
       };
 
-      virtual Eigen::MatrixXd Compute(const Eigen::MatrixXd& x) {
+      virtual Mat Compute(const Mat& x) {
         // Subtract each row's max before exp() to avoid overflow; the result is unchanged.
-        Eigen::MatrixXd exp_x = (x.colwise() - x.rowwise().maxCoeff()).array().exp();
-        Eigen::VectorXd sum_exp = exp_x.rowwise().sum();
+        Mat exp_x = (x.colwise() - x.rowwise().maxCoeff()).array().exp();
+        ColVec sum_exp = exp_x.rowwise().sum();
         return exp_x.array().colwise() / sum_exp.array();
       }
 
       // Diagonal of the Jacobian only; Backward() below uses the full Jacobian.
-      virtual Eigen::MatrixXd ComputeDerivative(const Eigen::MatrixXd& x) {
-        Eigen::MatrixXd s = Compute(x);
+      virtual Mat ComputeDerivative(const Mat& x) {
+        Mat s = Compute(x);
         return s.array() * (1 - s.array());
       }
 
       // Full Jacobian-vector product per row: dx = s * (g - sum(g * s)).
-      virtual Eigen::MatrixXd Backward(const Eigen::MatrixXd& x, const Eigen::MatrixXd& grad) {
-        Eigen::ArrayXXd s = Compute(x).array();
-        Eigen::ArrayXd dot = (grad.array() * s).rowwise().sum();
+      virtual Mat Backward(const Mat& x, const Mat& grad) {
+        Arr s = Compute(x).array();
+        ColArr dot = (grad.array() * s).rowwise().sum();
         return s * (grad.array().colwise() - dot);
       }
   };

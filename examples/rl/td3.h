@@ -19,10 +19,10 @@ namespace RL
 {
   struct ContinuousExperience
   {
-    Eigen::RowVectorXd state;
-    Eigen::RowVectorXd action;   // in [-1, 1]
+    Neural::RowVec state;
+    Neural::RowVec action;   // in [-1, 1]
     double reward;
-    Eigen::RowVectorXd next_state;
+    Neural::RowVec next_state;
     bool terminal;               // true end of the episode: no bootstrapping
     double anchorScale = 1.0;    // per-transition multiplier on anchorWeight (1 = full, 0 = free)
   };
@@ -94,12 +94,12 @@ namespace RL
     void SetAnchorWeight(double w) { m_cfg.anchorWeight = w; }
 
     // Deterministic policy, or with Gaussian exploration noise (uniform random during warm-up).
-    Eigen::RowVectorXd Act(const Eigen::RowVectorXd &state, bool explore)
+    Neural::RowVec Act(const Neural::RowVec &state, bool explore)
     {
       if (explore && randomWarmup && m_buffer.Size() < m_cfg.warmup) {
-        return Eigen::RowVectorXd(Neural::Core::RandomMatrix(1, m_cfg.actionSize, -1, 1));
+        return Neural::RowVec(Neural::Core::RandomMatrix(1, m_cfg.actionSize, -1, 1));
       }
-      Eigen::RowVectorXd a = m_actor->PredictBatch(state).row(0);
+      Neural::RowVec a = m_actor->PredictBatch(state).row(0);
       if (explore) {
         std::normal_distribution<double> noise(0.0, m_cfg.explorationNoise);
         for (int i = 0; i < a.size(); i++) a(i) += noise(Neural::Core::Rng());
@@ -116,8 +116,8 @@ namespace RL
       if (m_buffer.Size() < m_cfg.warmup) return;
 
       const int n = m_cfg.batchSize, S = m_cfg.stateSize, A = m_cfg.actionSize;
-      Eigen::MatrixXd states(n, S), actions(n, A), next_states(n, S);
-      Eigen::VectorXd rewards(n), notDone(n), anchorScales(n);
+      Neural::Mat states(n, S), actions(n, A), next_states(n, S);
+      Neural::ColVec rewards(n), notDone(n), anchorScales(n);
       for (int i = 0; i < n; i++) {
         const ContinuousExperience &e = m_buffer.Sample();
         states.row(i) = e.state;
@@ -129,7 +129,7 @@ namespace RL
       }
 
       // Target policy smoothing: clipped noise on the target actor's action.
-      Eigen::MatrixXd next_actions = m_actorTarget->PredictBatch(next_states);
+      Neural::Mat next_actions = m_actorTarget->PredictBatch(next_states);
       std::normal_distribution<double> noise(0.0, m_cfg.targetNoise);
       for (int i = 0; i < next_actions.size(); i++) {
         double e = std::clamp(noise(Neural::Core::Rng()), -m_cfg.targetNoiseClip, m_cfg.targetNoiseClip);
@@ -137,12 +137,12 @@ namespace RL
       }
 
       // Clipped double-Q target: y = r + gamma * min(Q1', Q2').
-      Eigen::MatrixXd next_sa = Concat(next_states, next_actions);
-      Eigen::VectorXd q1 = m_criticTarget[0]->PredictBatch(next_sa).col(0);
-      Eigen::VectorXd q2 = m_criticTarget[1]->PredictBatch(next_sa).col(0);
-      Eigen::MatrixXd y = rewards + m_cfg.gamma * (notDone.array() * q1.cwiseMin(q2).array()).matrix();
+      Neural::Mat next_sa = Concat(next_states, next_actions);
+      Neural::ColVec q1 = m_criticTarget[0]->PredictBatch(next_sa).col(0);
+      Neural::ColVec q2 = m_criticTarget[1]->PredictBatch(next_sa).col(0);
+      Neural::Mat y = rewards + m_cfg.gamma * (notDone.array() * q1.cwiseMin(q2).array()).matrix();
 
-      Eigen::MatrixXd sa = Concat(states, actions);
+      Neural::Mat sa = Concat(states, actions);
       for (int i = 0; i < 2; i++) {
         m_critic[i]->Fit(sa, y, 1, m_cfg.criticLearningRate, n, 0);
       }
@@ -157,22 +157,24 @@ namespace RL
       // Deterministic policy gradient: maximise Q1(s, actor(s)).
       // dL/dQ = -1/n for L = -mean(Q); the critic passes it back to its action inputs
       // (without updating itself), and the actor back-propagates that into its weights.
-      Eigen::MatrixXd piNext;
+      Neural::Mat piNext;
       if (m_cfg.actorSmooth > 0) piNext = m_actor->PredictBatch(next_states);
-      Eigen::MatrixXd pi = m_actor->PredictBatch(states);   // last: Backward() needs its inputs
-      Eigen::MatrixXd q = m_critic[0]->PredictBatch(Concat(states, pi));
+      Neural::Mat pi = m_actor->PredictBatch(states);   // last: Backward() needs its inputs
+      Neural::Mat q = m_critic[0]->PredictBatch(Concat(states, pi));
       const bool anchored = m_anchor && m_cfg.anchorWeight > 0;
-      double scale = anchored ? 1.0 / std::max(1e-3, q.cwiseAbs().mean()) : 1.0;
-      Eigen::MatrixXd dQ = Eigen::MatrixXd::Constant(n, 1, -scale / n);
-      Eigen::MatrixXd dAction = m_critic[0]->InputGradient(dQ).rightCols(A);
+      double scale = anchored ? 1.0 / std::max(1e-3, (double)q.cwiseAbs().mean()) : 1.0;
+      Neural::Mat dQ = Neural::Mat::Constant(n, 1, -scale / n);
+      Neural::Mat dAction = m_critic[0]->InputGradient(dQ).rightCols(A);
       if (anchored) dAction += (2 * m_cfg.anchorWeight / n) * (anchorScales.asDiagonal() * (pi - m_anchor->PredictBatch(states)));
       if (m_cfg.actorSmooth > 0) {
-        Eigen::VectorXd smoothMask = notDone.cwiseProduct(anchorScales);
+        Neural::ColVec smoothMask = notDone.cwiseProduct(anchorScales);
         dAction += (2 * m_cfg.actorSmooth / n) * (smoothMask.asDiagonal() * (pi - piNext));
       }
       if (m_cfg.actorSaturation > 0) {
+        // the output nearest to 1 that Scalar can tell from it (see Tanh::ComputeDerivative)
+        const double limit = 1.0 - Eigen::NumTraits<Neural::Scalar>::epsilon();
         for (int i = 0; i < pi.size(); i++) {
-          double a = std::clamp(pi(i), -1 + 1e-12, 1 - 1e-12), z = std::atanh(a);
+          double a = std::clamp((double)pi(i), -limit, limit), z = std::atanh(a);
           double excess = std::fabs(z) - m_cfg.saturationLimit;
           // divided by tanh' = 1 - a^2, which back-propagation multiplies in again: the
           // gradient arrives at z undiminished however saturated the output is
@@ -189,7 +191,7 @@ namespace RL
 
     // Behaviour cloning: fit the actor to demonstration actions (rows of `actions` in
     // (-1, 1)) by mean squared error; the target actor is synced to it. Returns the loss.
-    double PretrainActor(const Eigen::MatrixXd &states, const Eigen::MatrixXd &actions,
+    double PretrainActor(const Neural::Mat &states, const Neural::Mat &actions,
                          int epochs, double learningRate, int batchSize = 256)
     {
       m_actor->Fit(states, actions, epochs, learningRate, batchSize, 0);
@@ -198,9 +200,9 @@ namespace RL
     }
 
     // The first critic's value of an action (for display).
-    double Q(const Eigen::RowVectorXd &state, const Eigen::RowVectorXd &action)
+    double Q(const Neural::RowVec &state, const Neural::RowVec &action)
     {
-      Eigen::MatrixXd sa(1, state.size() + action.size());
+      Neural::Mat sa(1, state.size() + action.size());
       sa << state, action;
       return m_critic[0]->PredictBatch(sa)(0, 0);
     }
@@ -222,6 +224,8 @@ namespace RL
     {
       Neural::Network *actor = LoadIfExists(prefix + "_actor");
       if (actor == nullptr) return false;
+      auto *first = dynamic_cast<Neural::Fc_Layer *>(actor->GetLayer(0));
+      m_loadedStateSize = first ? (int)first->Weights().rows() : 0;
       if (!WidenState(actor, 0)) { delete actor; return false; }
       m_actor.reset(actor);
       for (int i = 0; i < 2; i++) {
@@ -234,15 +238,19 @@ namespace RL
       return true;
     }
 
+    // State size of the file last given to Load(), before widening.
+    int LoadedStateSize() const { return m_loadedStateSize; }
+
   private:
     Td3Config m_cfg;
+    int m_loadedStateSize = 0;
     std::unique_ptr<Neural::Network> m_actor, m_actorTarget, m_anchor;
     std::unique_ptr<Neural::Network> m_critic[2], m_criticTarget[2];
     ReplayBuffer<ContinuousExperience> m_buffer;
 
-    static Eigen::MatrixXd Concat(const Eigen::MatrixXd &a, const Eigen::MatrixXd &b)
+    static Neural::Mat Concat(const Neural::Mat &a, const Neural::Mat &b)
     {
-      Eigen::MatrixXd ab(a.rows(), a.cols() + b.cols());
+      Neural::Mat ab(a.rows(), a.cols() + b.cols());
       ab << a, b;
       return ab;
     }
@@ -252,11 +260,11 @@ namespace RL
     {
       auto *first = dynamic_cast<Neural::Fc_Layer *>(net->GetLayer(0));
       if (!first) return false;
-      Eigen::MatrixXd w = first->Weights();
+      Neural::Mat w = first->Weights();
       int have = (int)w.rows() - extra, want = m_cfg.stateSize;
       if (have == want) return true;
       if (have <= 0 || have > want) return false;
-      Eigen::MatrixXd wide = Eigen::MatrixXd::Zero(want + extra, w.cols());
+      Neural::Mat wide = Neural::Mat::Zero(want + extra, w.cols());
       wide.topRows(have) = w.topRows(have);
       wide.bottomRows(extra) = w.bottomRows(extra);
       first->SetWeights(wide);

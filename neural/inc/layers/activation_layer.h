@@ -11,7 +11,7 @@ namespace Neural
   {
     private:
       Activation *p_activation;
-      Eigen::MatrixXd m_input;
+      Mat m_input;
 
     public:
       explicit Activation_Layer(ActivationType type);
@@ -20,8 +20,8 @@ namespace Neural
 
       LayerType Type() const override { return LayerType::ACTIVATION; }
 
-      Eigen::MatrixXd FeedForward(const Eigen::MatrixXd& input_data) override;
-      Eigen::MatrixXd BackPropagation(const Eigen::MatrixXd& output_error, double learning_rate) override;
+      Mat FeedForward(const Mat& input_data) override;
+      Mat BackPropagation(const Mat& output_error, double learning_rate) override;
 
       void SaveLayer(std::ofstream &outfile) override;
       static Activation_Layer* LoadLayer(std::ifstream &infile);

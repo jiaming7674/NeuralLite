@@ -4,7 +4,7 @@
 #include <iostream>
 #include <fstream>
 #include <memory>
-#include <Eigen/Dense>
+#include "types.h"
 
 #include "activation.h"
 #include "../optimizers/optimizer.h"
@@ -31,12 +31,12 @@ namespace Neural
       virtual LayerType Type() const = 0;
 
       // input: samples x features (one sample per row)
-      virtual Eigen::MatrixXd FeedForward(const Eigen::MatrixXd& input) = 0;
+      virtual Mat FeedForward(const Mat& input) = 0;
       // output_error: dL/d(output). Updates parameters, returns dL/d(input).
-      virtual Eigen::MatrixXd BackPropagation(const Eigen::MatrixXd& output_error, double learning_rate) = 0;
+      virtual Mat BackPropagation(const Mat& output_error, double learning_rate) = 0;
       // dL/d(input) for the last FeedForward, without touching parameters or optimizer state.
       // Parameter-free layers can rely on the default.
-      virtual Eigen::MatrixXd InputGradient(const Eigen::MatrixXd& output_error) {
+      virtual Mat InputGradient(const Mat& output_error) {
         return BackPropagation(output_error, 0.0);
       }
       // Writes the layer body (the LayerType tag is written by Network::SaveModel).

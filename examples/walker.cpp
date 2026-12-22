@@ -107,10 +107,10 @@ struct EpisodeStats
 
 void TrainStep(WalkerEnv &env, RL::Td3Agent &agent, EpisodeStats &stats)
 {
-  Eigen::RowVectorXd state = env.Observe();
-  Eigen::RowVectorXd action = agent.Act(state, true);
+  Neural::RowVec state = env.Observe();
+  Neural::RowVec action = agent.Act(state, true);
   WalkerEnv::StepResult r = env.Step(action);
-  Eigen::RowVectorXd nextState = env.Observe();
+  Neural::RowVec nextState = env.Observe();
 
   agent.Remember({state, action, r.reward, nextState, r.terminal});
   if (env.Humanoid()) {
@@ -331,7 +331,7 @@ int RunChecks()
   // 2. With zero torques the figure collapses, joints stay together and within limits.
   for (int legs = 1; legs <= 2; legs++) {
     WalkerEnv env(legs, 3);
-    Eigen::RowVectorXd zero = Eigen::RowVectorXd::Zero(env.ActionSize());
+    Neural::RowVec zero = Neural::RowVec::Zero(env.ActionSize());
     double maxGap = 0, maxLimit = 0;
     bool fell = false, finite = true;
     auto start = std::chrono::steady_clock::now();
@@ -361,7 +361,7 @@ int RunChecks()
     WalkerEnv env(2, 4);
     std::vector<double> target;
     for (size_t j = 0; j < env.world.joints.size(); j++) target.push_back(env.world.JointAngle((int)j));
-    Eigen::RowVectorXd a(env.ActionSize());
+    Neural::RowVec a(env.ActionSize());
     int s = 0;
     for (; s < 100; s++) {
       for (int j = 0; j < a.size(); j++) {
@@ -381,7 +381,7 @@ int RunChecks()
     w.dragLocal = {0, 0};
     Physics::Vec2 target = w.bodies[env.head].pos + Physics::Vec2(0.3, 0.5);
     w.dragTarget = target;
-    Eigen::RowVectorXd zero = Eigen::RowVectorXd::Zero(env.ActionSize());
+    Neural::RowVec zero = Neural::RowVec::Zero(env.ActionSize());
     for (int s = 0; s < 150; s++) env.Step(zero);
     Physics::Vec2 d = w.bodies[env.head].pos - target;
     double err = std::sqrt(Physics::Dot(d, d));
@@ -443,7 +443,7 @@ int RunChecks()
 
     // Humanoid on stairs: observations include the steps ahead and stay finite.
     WalkerEnv env(2, 6, 0.17, 15.0);
-    Eigen::RowVectorXd zero = Eigen::RowVectorXd::Zero(env.ActionSize());
+    Neural::RowVec zero = Neural::RowVec::Zero(env.ActionSize());
     bool finite = true;
     for (int i = 0; i < 100; i++) { env.Step(zero); finite = finite && env.Observe().allFinite(); }
     check(finite && !env.world.terrain.Flat(), "humanoid on stairs + ramps: finite observations", finite);
@@ -476,11 +476,11 @@ int RunChecks()
     for (double gw : {0.0, 1.5}) {
       WalkerEnv env(2, 7);
       env.gaitWeight = gw;
-      Eigen::RowVectorXd a(env.ActionSize());
+      Neural::RowVec a(env.ActionSize());
       for (int i = 0; i < a.size(); i++) a(i) = 0.1 * (i + 1) - 0.5;
       env.Step(a);
-      Eigen::RowVectorXd s = env.Observe();
-      Eigen::RowVectorXd sm = env.MirrorObservation(s);
+      Neural::RowVec s = env.Observe();
+      Neural::RowVec sm = env.MirrorObservation(s);
       double obsRoundTrip = (env.MirrorObservation(sm) - s).norm();
       double actRoundTrip = (env.MirrorAction(env.MirrorAction(a)) - a).norm();
       check(obsRoundTrip < 1e-12, gw > 0 ? "mirror observation round-trip (gait)" : "mirror observation round-trip (base)", obsRoundTrip);

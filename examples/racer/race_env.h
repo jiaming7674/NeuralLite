@@ -3,10 +3,13 @@
 
 // Reinforcement-learning environment for the racer (header-only, no raylib).
 //
-// Action (2 values in [-1, 1], decided every kControlDt = 1/20 s):
+// How a policy is connected to the car is a DriverSpec: its sensors, how often it decides and
+// the scale of its steering output. It is saved beside the model (<prefix>_spec), so every
+// model keeps driving the way it was trained. What follows is the original one.
+// Action (2 values in [-1, 1], decided every 1/20 s):
 //   [0] steer  -1 full right .. +1 full left (target; the steering rack limits its speed)
 //   [1] pedal  > 0 throttle, < 0 brake (the pedals ramp towards it like a driver's foot)
-// Observation (kObservationSize values, roughly in [-1, 1]): range-finder rays, centre-line
+// Observation (kMapObservation values, roughly in [-1, 1]): range-finder rays, centre-line
 // points ahead, the car's motion, where it is on the track, the surface under each wheel,
 // tire slip and its own current inputs. Only things a driver could sense: no world
 // coordinates, so a policy carries over to tracks it never saw.
@@ -15,38 +18,112 @@
 // Curriculum: stage 1 = clean laps (any real wall hit ends the episode), stage 2 = fast
 // laps (only heavy crashes end it).
 
-#include <Eigen/Dense>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <deque>
+#include <fstream>
 #include <random>
 #include <string>
 #include <utility>
 #include <vector>
+#include "types.h"
 #include "bot.h"
 #include "sensors.h"
 #include "world.h"
 
 namespace Racer
 {
-  constexpr int kAiSubsteps = 12;                          // physics steps per decision
-  constexpr double kControlDt = kAiSubsteps * kPhysicsDt;  // 0.05 s
   constexpr int kActionSize = 2;
+  constexpr double kRewardDt = 0.05;   // s, the per-decision reward terms are meant for this step
+
+  // The far points come last: a model trained on the first 50 values still loads (its missing
+  // input weights become 0, so it drives exactly as before), see Td3Agent::Load().
+  constexpr int kFarPoints = 3;
+  constexpr int kMapObservation = 15 + 16 + 6 + 2 + 4 + 2 + 3 + 2 + 2 * kFarPoints;   // 56
+  constexpr int kOnboardObservation = 23 + 6 + 2 + 4 + 2 + 3 + 2 + kActionSize;       // 44
 
   // ---- shared by the environment and the GUI's AI driver ----
 
-  inline Controls ActionToControls(const Eigen::RowVectorXd &a)
+  struct DriverSpec
+  {
+    // false: rays every 15 deg to 120 m plus centre-line points up to 288 m ahead, taken from the
+    //        track data, so also around corners the car cannot see yet.
+    // true:  only what sensors on the car can measure: a range finder (dense ahead, 300 m, walls
+    //        hide what is behind them), a lane camera, inertial / wheel-speed sensors.
+    bool onboard = false;
+    int substeps = 12;       // physics steps per decision: 12 = 20 Hz, 6 = 40 Hz
+    // false: steer = action.  true: 0.2 a + 0.8 a^3, five times finer around the centre (1 g of
+    // side force at 200 km/h takes 0.022 of the lock) and still reaching full lock.
+    bool fineSteer = false;
+
+    double Dt() const { return substeps * kPhysicsDt; }
+    double Rate() const { return 1.0 / Dt(); }
+    int ObservationSize() const { return onboard ? kOnboardObservation : kMapObservation; }
+
+    double SteerFromAction(double a) const { return fineSteer ? 0.2 * a + 0.8 * a * a * a : a; }
+    double ActionFromSteer(double steer) const
+    {
+      if (!fineSteer) return steer;
+      double a = steer;
+      for (int i = 0; i < 30; i++) {   // Newton; the slope is never below 0.2
+        double d = (SteerFromAction(a) - steer) / (0.2 + 2.4 * a * a);
+        a -= d;
+        if (std::fabs(d) < 1e-12) break;
+      }
+      return a;
+    }
+
+    std::string Describe() const
+    {
+      return std::string(onboard ? "on-board sensors" : "map sensors") + ", " +
+             std::to_string((int)std::lround(Rate())) + " Hz, " + (fineSteer ? "fine" : "linear") + " steering";
+    }
+
+    // <prefix>_spec; a model without one is an original (default) driver.
+    bool Save(const std::string &prefix) const
+    {
+      std::ofstream f(prefix + "_spec");
+      f << "sensors " << (onboard ? "onboard" : "map") << "\nrate " << (int)std::lround(Rate())
+        << "\nsteer " << (fineSteer ? "fine" : "linear") << "\n";
+      return (bool)f;
+    }
+    static DriverSpec Load(const std::string &prefix)
+    {
+      DriverSpec d;
+      std::ifstream f(prefix + "_spec");
+      std::string key, value;
+      while (f >> key >> value) d.Set(key, value);
+      return d;
+    }
+    // sensors map|onboard, rate 20|40|..., steer linear|fine. False if not understood.
+    bool Set(const std::string &key, const std::string &value)
+    {
+      if (key == "sensors" && (value == "map" || value == "onboard")) { onboard = value == "onboard"; return true; }
+      if (key == "steer" && (value == "linear" || value == "fine")) { fineSteer = value == "fine"; return true; }
+      if (key == "rate") {
+        int hz = std::atoi(value.c_str()), physics = (int)std::lround(1.0 / kPhysicsDt);
+        if (hz < 5 || hz > physics || physics % hz != 0) return false;
+        substeps = physics / hz;
+        return true;
+      }
+      return false;
+    }
+  };
+
+  inline Controls ActionToControls(const Neural::RowVec &a, const DriverSpec &spec)
   {
     Controls c;
-    c.steer = Clamp(a(0), -1, 1);
+    c.steer = spec.SteerFromAction(Clamp(a(0), -1, 1));
     c.throttle = std::max(0.0, Clamp(a(1), -1, 1));
     c.brake = std::max(0.0, -Clamp(a(1), -1, 1));
     return c;
   }
 
-  inline Eigen::RowVectorXd ControlsToAction(const Controls &c)
+  inline Neural::RowVec ControlsToAction(const Controls &c, const DriverSpec &spec)
   {
-    Eigen::RowVectorXd a(kActionSize);
-    a(0) = Clamp(c.steer, -1, 1);
+    Neural::RowVec a(kActionSize);
+    a(0) = spec.ActionFromSteer(Clamp(c.steer, -1, 1));
     a(1) = c.brake > 0.01 ? -Clamp(c.brake, 0, 1) : Clamp(c.throttle, 0, 1);
     return a;
   }
@@ -71,19 +148,71 @@ namespace Racer
     }
   };
 
-  inline SensorConfig AiSensorConfig() { return SensorConfig(); }
+  inline SensorConfig AiSensorConfig(const DriverSpec &spec)
+  {
+    SensorConfig c;
+    if (spec.onboard) {
+      // dense ahead, where a few degrees are the difference between the road and the wall
+      c.frontAngles.clear();
+      for (double deg : {90, 65, 45, 32, 23, 16, 11, 7, 4, 2, 0, -2, -4, -7, -11, -16, -23, -32, -45, -65, -90})
+        c.frontAngles.push_back(deg * kPi / 180);
+      c.range = 300;
+      c.aheadPoints = 0;
+      c.farDistances.clear();
+    }
+    return c;
+  }
 
-  // The far points come last: a model trained on the first 50 values still loads (its missing
-  // input weights become 0, so it drives exactly as before), see Td3Agent::Load().
-  constexpr int kFarPoints = 3;
-  constexpr int kObservationSize = 15 + 16 + 6 + 2 + 4 + 2 + 3 + 2 + 2 * kFarPoints;   // 56
+  // Spreads small values out: slope (1 + k) / k at 0, still +-1 at +-1.
+  inline double Magnify(double x, double k) { return x * (1 + k) / (k + std::fabs(x)); }
 
-  inline Eigen::RowVectorXd BuildObservation(const World &w, int index, const SensorReading &sr,
-                                             const SensorConfig &cfg, const Controls &pedals)
+  // `lastAction`: the policy's previous output.
+  inline Neural::RowVec BuildOnboardObservation(const World &w, int index, const SensorReading &sr,
+                                                const SensorConfig &cfg, const Controls &pedals,
+                                                const Neural::RowVec &lastAction)
   {
     const Vehicle &car = w.cars[index];
     const CarStatus &st = w.status[index];
-    Eigen::RowVectorXd o(kObservationSize);
+    Neural::RowVec o(kOnboardObservation);
+    int k = 0;
+    // range finder: 21 rays ahead, 2 back
+    for (int i = 0; i < 23; i++)
+      o(k++) = i < (int)sr.distance.size() ? std::sqrt(sr.distance[i] / cfg.range) : 1.0;
+    // inertial and wheel-speed sensors
+    Vec2 v = car.BodyVelocity();
+    o(k++) = v.x / 50.0;
+    o(k++) = Clamp(v.y / 10.0, -2, 2);
+    o(k++) = Clamp(car.YawRate() / 2.0, -2, 2);
+    o(k++) = Clamp(car.BodySlip() / 0.5, -2, 2);
+    o(k++) = car.Rpm() / car.spec.engine.redlineRpm;
+    o(k++) = car.Gear() / (double)car.spec.gears.size();
+    // lane camera: where the car is on the road right here, and at what angle to it. On a fast
+    // straight these are around 0.01, so they are magnified.
+    o(k++) = Magnify(Clamp(st.lateral / w.track.wallOffset, -1.5, 1.5), 0.3);
+    o(k++) = Magnify(Clamp(st.headingError, -2, 2), 0.1);
+    for (int i = 0; i < 4; i++)
+      o(k++) = st.wheelSurface[i] == Surface::Asphalt ? 0.0 : (st.wheelSurface[i] == Surface::Curb ? 0.5 : 1.0);
+    double rearSlip = 0.5 * (car.GetWheel(RL).tire.slipRatio + car.GetWheel(RR).tire.slipRatio);
+    double frontAngle = 0.5 * (car.GetWheel(FL).tire.slipAngle + car.GetWheel(FR).tire.slipAngle);
+    o(k++) = Clamp(rearSlip / 0.3, -2, 2);
+    o(k++) = Clamp(frontAngle / 0.3, -2, 2);
+    // its own controls: where they are, and what it asked for last
+    o(k++) = Magnify(car.SteerAngle() / car.spec.maxSteer, 0.1);
+    o(k++) = pedals.throttle;
+    o(k++) = pedals.brake;
+    Vec2 acc = car.Acceleration();
+    o(k++) = Clamp(acc.x / kGravity, -2, 2);
+    o(k++) = Clamp(acc.y / kGravity, -2, 2);
+    for (int i = 0; i < kActionSize; i++) o(k++) = lastAction(i);
+    return o;
+  }
+
+  inline Neural::RowVec BuildMapObservation(const World &w, int index, const SensorReading &sr,
+                                            const SensorConfig &cfg, const Controls &pedals)
+  {
+    const Vehicle &car = w.cars[index];
+    const CarStatus &st = w.status[index];
+    Neural::RowVec o(kMapObservation);
     int k = 0;
     // rays: square root, so the near range (what matters for not crashing) is spread out
     for (int i = 0; i < 15; i++)
@@ -123,10 +252,18 @@ namespace Racer
     return o;
   }
 
+  inline Neural::RowVec BuildObservation(const DriverSpec &spec, const World &w, int index, const SensorReading &sr,
+                                         const SensorConfig &cfg, const Controls &pedals, const Neural::RowVec &lastAction)
+  {
+    return spec.onboard ? BuildOnboardObservation(w, index, sr, cfg, pedals, lastAction)
+                        : BuildMapObservation(w, index, sr, cfg, pedals);
+  }
+
   // ---- environment ----
 
   struct RaceEnvConfig
   {
+    DriverSpec driver;             // sensors, decision rate and steering scale of the policy
     int stage = 1;                 // 1 clean laps, 2 fast laps
     int trackPool = 40;            // random training tracks: seeds trackSeed .. trackSeed + pool - 1
     uint32_t trackSeed = 1;
@@ -173,7 +310,7 @@ namespace Racer
     double driftSlipMax = 0.85;    // rad (~49 deg, fades to 0 before spin)
 
     // derived from the stage unless set (> 0)
-    double crashImpulse = 0;       // N s of wall impulse within one decision that ends the episode
+    double crashImpulse = 0;       // N s of wall impulse within kRewardDt that ends the episode
     double crashPenalty = 0;
 
     double CrashImpulse() const { return crashImpulse > 0 ? crashImpulse : (stage <= 1 ? 1200.0 : 5000.0); }
@@ -237,14 +374,17 @@ namespace Racer
     double progress = cfg.progressScale * dp;
     double drift = cfg.DriftScale() * DriftQuality(car, st, track, cfg) * std::max(0.0, dp);
     double wallTerm = -cfg.wallScale * wallImpulse;
-    double grass = -cfg.grassPenalty * grassWheels / 4.0;
-    double steerJerk = -cfg.SteerJerk() * steerDelta * steerDelta;
-    double pedalJerk = -cfg.PedalJerk() * pedalDelta * pedalDelta;
+    // The settings are per decision at 20 Hz. At another rate the same driving must cost the same
+    // per second: k for what lasts, 1/k for squared changes (a sweep is cut into more, smaller ones).
+    const double k = cfg.driver.Dt() / kRewardDt;
+    double grass = -k * cfg.grassPenalty * grassWheels / 4.0;
+    double steerJerk = -cfg.SteerJerk() * steerDelta * steerDelta / k;
+    double pedalJerk = -cfg.PedalJerk() * pedalDelta * pedalDelta / k;
     bool onStraight = OnStraight(track, st.hint, cfg);
-    double straight = onStraight ? -cfg.StraightSteer() * steer * steer : 0.0;
-    double sway = onStraight ? -cfg.straightYaw * car.YawRate() * car.YawRate() : 0.0;
-    double timeTerm = -cfg.TimePenalty();
-    double slow = car.Speed() < 1.0 ? -cfg.slowPenalty : 0.0;
+    double straight = onStraight ? -k * cfg.StraightSteer() * steer * steer : 0.0;
+    double sway = onStraight ? -k * cfg.straightYaw * car.YawRate() * car.YawRate() : 0.0;
+    double timeTerm = -k * cfg.TimePenalty();
+    double slow = car.Speed() < 1.0 ? -k * cfg.slowPenalty : 0.0;
     return {{"progress", progress}, {"drift", drift}, {"wall", wallTerm}, {"grass", grass},
             {"steerJerk", steerJerk}, {"pedalJerk", pedalJerk}, {"straight", straight},
             {"sway", sway}, {"time", timeTerm}, {"slow", slow}};
@@ -261,7 +401,6 @@ namespace Racer
     };
 
     RaceEnvConfig cfg;
-    SensorConfig sensors = AiSensorConfig();
     CarSpec spec;
     World world;
     PedalRamp pedals;
@@ -308,31 +447,44 @@ namespace Racer
       if (randomStart) PlaceRandomly();
       m_prevSteer = pedals.out.steer;
       m_prevPedal = pedals.out.brake > 0.01 ? -pedals.out.brake : pedals.out.throttle;
+      m_lastAction = ControlsToAction(pedals.out, cfg.driver);
+      m_recentWall.clear();
       m_time = 0;
       m_bestProgress = world.status[0].progress;
       m_lastGain = 0;
       terms.clear();
     }
 
-    Eigen::RowVectorXd Observe() const
+    Neural::RowVec Observe() const { return ObserveAs(cfg.driver); }
+
+    // The same moment as a driver with other sensors would observe it (a teacher, for example).
+    Neural::RowVec ObserveAs(const DriverSpec &spec) const
     {
-      SensorReading sr = ReadSensors(world, 0, sensors);
-      return BuildObservation(world, 0, sr, sensors, pedals.out);
+      SensorConfig sensors = AiSensorConfig(spec);
+      Neural::RowVec last = m_lastAction;
+      last(0) = spec.ActionFromSteer(cfg.driver.SteerFromAction(last(0)));
+      return BuildObservation(spec, world, 0, ReadSensors(world, 0, sensors), sensors, pedals.out, last);
     }
 
-    StepResult Step(const Eigen::RowVectorXd &action)
+    StepResult Step(const Neural::RowVec &action)
     {
-      Controls target = ActionToControls(action);
+      Controls target = ActionToControls(action, cfg.driver);
+      m_lastAction = action;
       const CarStatus &st = world.status[0];
       double before = st.progress, wall = 0;
       std::vector<Controls> controls(world.cars.size());
-      for (int i = 0; i < kAiSubsteps; i++) {
+      for (int i = 0; i < cfg.driver.substeps; i++) {
         controls[0] = pedals.Update(target, kPhysicsDt);
         world.Step(controls);
         wall += st.wallImpulse;
       }
       world.events.clear();
-      m_time += kControlDt;
+      m_time += cfg.driver.Dt();
+      // one hit spreads over a few decisions at higher rates: judge it over the same time
+      m_recentWall.push_back(wall);
+      if ((int)m_recentWall.size() > std::max(1, (int)std::lround(kRewardDt / cfg.driver.Dt()))) m_recentWall.pop_front();
+      double hit = 0;
+      for (double w : m_recentWall) hit += w;
 
       StepResult r;
       double dp = st.progress - before;
@@ -344,7 +496,7 @@ namespace Racer
       double end = 0;
 
       if (st.progress > m_bestProgress + 2.0) { m_bestProgress = st.progress; m_lastGain = m_time; }
-      if (wall > cfg.CrashImpulse()) { r.terminal = true; r.reason = "crash"; end = -cfg.CrashPenalty(); }
+      if (hit > cfg.CrashImpulse()) { r.terminal = true; r.reason = "crash"; end = -cfg.CrashPenalty(); }
       else if (st.wrongWayTime > cfg.wrongWayTime) { r.terminal = true; r.reason = "wrong way"; end = -cfg.CrashPenalty(); }
       else if (m_time - m_lastGain > cfg.stuckTime) { r.terminal = true; r.reason = "stuck"; end = -cfg.stuckPenalty; }
       else if (cfg.lapsToFinish > 0 && st.lap >= cfg.lapsToFinish) { r.truncated = true; r.reason = "finished"; }
@@ -365,6 +517,8 @@ namespace Racer
   private:
     std::vector<Track> m_pool, m_ovals;
     std::mt19937 m_rng;
+    Neural::RowVec m_lastAction = Neural::RowVec::Zero(kActionSize);
+    std::deque<double> m_recentWall;   // N s per decision, over the last kRewardDt
     double m_prevSteer = 0, m_prevPedal = 0, m_time = 0, m_bestProgress = 0, m_lastGain = 0, m_lastWall = 0;
 
     // A speed the car can carry here: the tightest corner within braking distance.

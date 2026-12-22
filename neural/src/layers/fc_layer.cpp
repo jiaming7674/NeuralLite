@@ -25,7 +25,7 @@ Fc_Layer::Fc_Layer(int input_size, int output_size, ActivationType activationTyp
                            : sqrt(6.0 / (input_size + output_size));
 
   this->m_weights = Core::RandomMatrix(input_size, output_size, -limit, limit);
-  this->m_bias = MatrixXd::Zero(1, output_size);
+  this->m_bias = Mat::Zero(1, output_size);
 }
 
 
@@ -35,7 +35,7 @@ Fc_Layer::~Fc_Layer()
 }
 
 
-MatrixXd Fc_Layer::FeedForward(const MatrixXd& input_data)
+Mat Fc_Layer::FeedForward(const Mat& input_data)
 {
   this->m_input = input_data;
   this->m_net_sum = (input_data * this->m_weights).rowwise() + this->m_bias.row(0);
@@ -52,15 +52,15 @@ MatrixXd Fc_Layer::FeedForward(const MatrixXd& input_data)
  * output_error is dL/d(output) and already carries the loss's 1/N averaging,
  * so weight and bias gradients are both plain sums over the batch.
  */
-MatrixXd Fc_Layer::BackPropagation(const MatrixXd& output_error, double learning_rate)
+Mat Fc_Layer::BackPropagation(const Mat& output_error, double learning_rate)
 {
-  MatrixXd delta = (this->p_activation != nullptr)
+  Mat delta = (this->p_activation != nullptr)
                      ? this->p_activation->Backward(this->m_net_sum, output_error)
                      : output_error;
 
-  MatrixXd input_error = delta * m_weights.transpose();   // before the update
-  MatrixXd weight_grad = m_input.transpose() * delta;
-  MatrixXd bias_grad = delta.colwise().sum();
+  Mat input_error = delta * m_weights.transpose();   // before the update
+  Mat weight_grad = m_input.transpose() * delta;
+  Mat bias_grad = delta.colwise().sum();
 
   m_optimizer->Update(m_weights, weight_grad, m_bias, bias_grad, learning_rate);
 
@@ -68,12 +68,28 @@ MatrixXd Fc_Layer::BackPropagation(const MatrixXd& output_error, double learning
 }
 
 
-MatrixXd Fc_Layer::InputGradient(const MatrixXd& output_error)
+Mat Fc_Layer::InputGradient(const Mat& output_error)
 {
-  MatrixXd delta = (this->p_activation != nullptr)
+  Mat delta = (this->p_activation != nullptr)
                      ? this->p_activation->Backward(this->m_net_sum, output_error)
                      : output_error;
   return delta * m_weights.transpose();
+}
+
+
+// Model files hold doubles whatever Scalar is, so either build reads the other's files.
+static void WriteDoubles(ofstream &outfile, const Mat &m)
+{
+  MatrixXd d = m.cast<double>();
+  outfile.write(reinterpret_cast<const char*>(d.data()), d.size() * sizeof(double));
+}
+
+
+static Mat ReadDoubles(ifstream &infile, int rows, int cols)
+{
+  MatrixXd d(rows, cols);
+  infile.read(reinterpret_cast<char*>(d.data()), d.size() * sizeof(double));
+  return d.cast<Scalar>();
 }
 
 
@@ -89,14 +105,14 @@ void Fc_Layer::SaveLayer(ofstream &outfile)
   int cols = this->m_weights.cols();
   outfile.write(reinterpret_cast<const char*>(&rows), sizeof(int));
   outfile.write(reinterpret_cast<const char*>(&cols), sizeof(int));
-  outfile.write(reinterpret_cast<const char*>(m_weights.data()), rows * cols * sizeof(double));
+  WriteDoubles(outfile, m_weights);
 
   // write the bias of the layer
   rows = this->m_bias.rows();
   cols = this->m_bias.cols();
   outfile.write(reinterpret_cast<const char*>(&rows), sizeof(int));
   outfile.write(reinterpret_cast<const char*>(&cols), sizeof(int));
-  outfile.write(reinterpret_cast<const char*>(m_bias.data()), rows * cols * sizeof(double));
+  WriteDoubles(outfile, m_bias);
 }
 
 
@@ -111,16 +127,12 @@ Fc_Layer* Fc_Layer::LoadLayer(ifstream &infile)
 
   Fc_Layer *layer = new Fc_Layer(rows, cols, type);
 
-  MatrixXd weights(rows, cols);
-  infile.read(reinterpret_cast<char*>(weights.data()), rows * cols * sizeof(double));
-  layer->SetWeights(weights);
+  layer->SetWeights(ReadDoubles(infile, rows, cols));
 
   infile.read(reinterpret_cast<char*>(&rows), sizeof(int));
   infile.read(reinterpret_cast<char*>(&cols), sizeof(int));
 
-  MatrixXd bias(rows, cols);
-  infile.read(reinterpret_cast<char*>(bias.data()), rows * cols * sizeof(double));
-  layer->SetBias(bias);
+  layer->SetBias(ReadDoubles(infile, rows, cols));
 
   return layer;
 }
@@ -137,18 +149,19 @@ void Fc_Layer::CopyParametersFrom(const Layer& other)
 void Fc_Layer::SoftUpdateFrom(const Layer& other, double tau)
 {
   const Fc_Layer& o = dynamic_cast<const Fc_Layer&>(other);
-  this->m_weights = tau * o.m_weights + (1 - tau) * this->m_weights;
-  this->m_bias = tau * o.m_bias + (1 - tau) * this->m_bias;
+  const Scalar take = (Scalar)tau, keep = (Scalar)(1 - tau);
+  this->m_weights = take * o.m_weights + keep * this->m_weights;
+  this->m_bias = take * o.m_bias + keep * this->m_bias;
 }
 
 
-void Fc_Layer::SetWeights(const Eigen::MatrixXd &weights)
+void Fc_Layer::SetWeights(const Mat &weights)
 {
   this->m_weights = weights;
 }
 
 
-void Fc_Layer::SetBias(const Eigen::MatrixXd &bias)
+void Fc_Layer::SetBias(const Mat &bias)
 {
   this->m_bias = bias;
 }

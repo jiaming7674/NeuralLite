@@ -59,9 +59,9 @@ public:
   }
 
   // Network input, roughly in [-1, 1].
-  Eigen::RowVectorXd Observe() const
+  Neural::RowVec Observe() const
   {
-    Eigen::RowVectorXd s(stateSize);
+    Neural::RowVec s(stateSize);
     s << x / xLimit, xDot / 3.0, theta / thetaLimit, thetaDot / 3.5;
     return s;
   }
@@ -140,7 +140,7 @@ struct EpisodeStats
 // Advances one environment step and learns from it.
 void TrainStep(CartPole &env, RL::DqnAgent &agent, EpisodeStats &stats, double extraForce = 0.0)
 {
-  Eigen::RowVectorXd state = env.Observe();
+  Neural::RowVec state = env.Observe();
   int action = agent.Act(state, false);
   StepResult r = env.Step(action, extraForce);
 

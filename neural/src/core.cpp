@@ -17,12 +17,12 @@ void Core::Seed(unsigned int seed)
 }
 
 
-MatrixXd Core::RandomMatrix(int rows, int cols, double min, double max)
+Mat Core::RandomMatrix(int rows, int cols, double min, double max)
 {
   std::uniform_real_distribution<double> dist(min, max);
-  MatrixXd m(rows, cols);
+  Mat m(rows, cols);
   for (int i = 0; i < m.size(); i++) {
-    m.data()[i] = dist(Rng());
+    m.data()[i] = (Scalar)dist(Rng());
   }
   return m;
 }

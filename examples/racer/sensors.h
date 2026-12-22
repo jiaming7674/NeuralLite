@@ -19,6 +19,7 @@ namespace Racer
   {
     int frontRays = 13;           // spread evenly over +-frontSpread
     double frontSpread = kPi / 2;
+    std::vector<double> frontAngles;   // if set: exactly these (rad) instead of frontRays / frontSpread
     std::vector<double> rearRays = {kPi * 5 / 6, -kPi * 5 / 6};   // looking back over the shoulders
     double range = 120.0;         // m
     int aheadPoints = 8;          // centre-line samples ahead ...
@@ -66,7 +67,8 @@ namespace Racer
     const Vehicle &car = w.cars[index];
     Vec2 o = car.Position();
     std::vector<double> angles;
-    for (int i = 0; i < cfg.frontRays; i++)
+    if (!cfg.frontAngles.empty()) angles = cfg.frontAngles;
+    else for (int i = 0; i < cfg.frontRays; i++)
       angles.push_back(cfg.frontRays == 1 ? 0.0 : cfg.frontSpread * (2.0 * i / (cfg.frontRays - 1) - 1.0));
     for (double a : cfg.rearRays) angles.push_back(a);
 

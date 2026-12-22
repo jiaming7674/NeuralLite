@@ -1,7 +1,7 @@
 #ifndef __CORE_H__
 #define __CORE_H__
 
-#include <Eigen/Dense>
+#include "types.h"
 #include <random>
 
 
@@ -17,7 +17,7 @@ namespace Neural
       static void Seed(unsigned int seed);
 
       // Matrix with entries uniformly distributed in [min, max].
-      static Eigen::MatrixXd RandomMatrix(int rows, int cols, double min, double max);
+      static Mat RandomMatrix(int rows, int cols, double min, double max);
   };
 }
 

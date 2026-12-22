@@ -104,10 +104,10 @@ public:
   }
 
   // Network input, all features in [-1, 1].
-  Eigen::RowVectorXd Observe() const
+  Neural::RowVec Observe() const
   {
     float angle = AngleToGoal() * DEG2RAD;
-    Eigen::RowVectorXd s(stateSize);
+    Neural::RowVec s(stateSize);
     s << sin(angle), cos(angle), DistanceToGoal() / maxDistance;
     return s;
   }
@@ -253,7 +253,7 @@ struct EpisodeStats
 // Advances one environment step and learns from it.
 void TrainStep(Environment &env, DqnAgent &agent, EpisodeStats &stats)
 {
-  Eigen::RowVectorXd state = env.Observe();
+  Neural::RowVec state = env.Observe();
   int action = agent.Act(state, false);
   StepResult r = env.Step(action);
 
