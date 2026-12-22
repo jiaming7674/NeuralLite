@@ -15,103 +15,14 @@
 #include <cstring>
 #include <random>
 #include <vector>
+#include "mesh.h"
+#include "scenery.h"
+#include "terrain.h"
 #include "track.h"
 #include "vehicle.h"
 
 namespace Racer
 {
-  inline Vector3 To3(Vec2 p, double h = 0) { return Vector3{(float)p.x, (float)h, (float)-p.y}; }
-  inline Vec2 From3(Vector3 v) { return Vec2(v.x, -v.z); }
-
-  inline Color Shade(Color c, float k)
-  {
-    auto ch = [&](unsigned char v) { return (unsigned char)std::min(255.0f, v * k); };
-    return Color{ch(c.r), ch(c.g), ch(c.b), c.a};
-  }
-
-  // ------------------------------------------------------------------ mesh building
-
-  class MeshBuilder
-  {
-  public:
-    void Tri(Vector3 a, Vector3 b, Vector3 c, Color col)
-    {
-      Vector3 n = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a)));
-      for (const Vector3 &p : {a, b, c}) {
-        m_v.insert(m_v.end(), {p.x, p.y, p.z});
-        m_n.insert(m_n.end(), {n.x, n.y, n.z});
-        m_c.insert(m_c.end(), {col.r, col.g, col.b, col.a});
-      }
-    }
-    void Quad(Vector3 a, Vector3 b, Vector3 c, Vector3 d, Color col)
-    {
-      Tri(a, b, c, col);
-      Tri(a, c, d, col);
-    }
-    // Axis-aligned box from min to max corner (5 faces: no bottom).
-    void Box(Vector3 lo, Vector3 hi, Color col, bool bottom = false)
-    {
-      Vector3 p[8] = {{lo.x, lo.y, lo.z}, {hi.x, lo.y, lo.z}, {hi.x, lo.y, hi.z}, {lo.x, lo.y, hi.z},
-                      {lo.x, hi.y, lo.z}, {hi.x, hi.y, lo.z}, {hi.x, hi.y, hi.z}, {lo.x, hi.y, hi.z}};
-      Quad(p[4], p[5], p[6], p[7], col);
-      Quad(p[0], p[1], p[5], p[4], Shade(col, 0.9f));
-      Quad(p[1], p[2], p[6], p[5], Shade(col, 0.9f));
-      Quad(p[2], p[3], p[7], p[6], Shade(col, 0.9f));
-      Quad(p[3], p[0], p[4], p[7], Shade(col, 0.9f));
-      if (bottom) Quad(p[0], p[1], p[2], p[3], col);
-    }
-    // Box placed on the ground at (x, z), rotated by `yaw` about the vertical axis.
-    void OrientedBox(Vector3 centre, float halfX, float halfZ, float y0, float y1, float yaw, Color col)
-    {
-      float c = cosf(yaw), s = sinf(yaw);
-      auto pt = [&](float x, float z, float y) {
-        return Vector3{centre.x + x * c + z * s, y, centre.z - x * s + z * c};
-      };
-      Vector3 p[8] = {pt(-halfX, -halfZ, y0), pt(halfX, -halfZ, y0), pt(halfX, halfZ, y0), pt(-halfX, halfZ, y0),
-                      pt(-halfX, -halfZ, y1), pt(halfX, -halfZ, y1), pt(halfX, halfZ, y1), pt(-halfX, halfZ, y1)};
-      Quad(p[4], p[5], p[6], p[7], col);
-      Quad(p[0], p[1], p[5], p[4], Shade(col, 0.9f));
-      Quad(p[1], p[2], p[6], p[5], Shade(col, 0.9f));
-      Quad(p[2], p[3], p[7], p[6], Shade(col, 0.9f));
-      Quad(p[3], p[0], p[4], p[7], Shade(col, 0.9f));
-    }
-    // Cylinder / cone along +y.
-    void Cylinder(Vector3 base, float r0, float r1, float h, int sides, Color col, bool cap = true)
-    {
-      for (int i = 0; i < sides; i++) {
-        float a0 = 2 * PI * i / sides, a1 = 2 * PI * (i + 1) / sides;
-        Vector3 b0{base.x + r0 * cosf(a0), base.y, base.z + r0 * sinf(a0)};
-        Vector3 b1{base.x + r0 * cosf(a1), base.y, base.z + r0 * sinf(a1)};
-        Vector3 t0{base.x + r1 * cosf(a0), base.y + h, base.z + r1 * sinf(a0)};
-        Vector3 t1{base.x + r1 * cosf(a1), base.y + h, base.z + r1 * sinf(a1)};
-        Color side = Shade(col, 0.85f + 0.15f * cosf(a0 + 0.8f));
-        if (r1 > 0.001f) Quad(b0, b1, t1, t0, side);
-        else Tri(b0, b1, t0, side);
-        if (cap && r1 > 0.001f) Tri(Vector3{base.x, base.y + h, base.z}, t0, t1, col);
-      }
-    }
-    bool Empty() const { return m_v.empty(); }
-
-    Mesh Build()
-    {
-      Mesh m{};
-      m.vertexCount = (int)(m_v.size() / 3);
-      m.triangleCount = m.vertexCount / 3;
-      m.vertices = (float *)MemAlloc((unsigned)(m_v.size() * sizeof(float)));
-      m.normals = (float *)MemAlloc((unsigned)(m_n.size() * sizeof(float)));
-      m.colors = (unsigned char *)MemAlloc((unsigned)m_c.size());
-      memcpy(m.vertices, m_v.data(), m_v.size() * sizeof(float));
-      memcpy(m.normals, m_n.data(), m_n.size() * sizeof(float));
-      memcpy(m.colors, m_c.data(), m_c.size());
-      UploadMesh(&m, false);
-      return m;
-    }
-
-  private:
-    std::vector<float> m_v, m_n;
-    std::vector<unsigned char> m_c;
-  };
-
   // ------------------------------------------------------------------ lighting shader
 
   inline const char *LitVertexShader()
@@ -169,6 +80,8 @@ void main() {
     Color stripe = {245, 245, 245, 255};
   };
 
+  constexpr float kBodyLift = 0.02f;   // body mesh drawn this much above its own coordinates
+
   // Body mesh centred on the collision box centre: x forward, y up, z = right.
   inline Mesh BuildCarBody(const CarSpec &s, const CarLook &look)
   {
@@ -178,21 +91,74 @@ void main() {
     std::vector<Vector2> prof = {{-hx, 0.28f}, {hx, 0.28f}, {hx, 0.60f}, {hx - 1.05f, 0.80f},
                                  {-hx + 0.35f, 0.90f}, {-hx, 0.86f}};
     Color dark{28, 28, 30, 255};
+    // wheel arches: openings in the side panels with a dark well behind them, deep enough
+    // for a front wheel at full lock (body coordinates; the body is drawn kBodyLift higher)
+    const float archR = (float)s.wheelRadius + 0.08f, archY = (float)s.wheelRadius - kBodyLift, wellZ = 0.45f;
+    const float archX[2] = {-hx + (float)s.overhangRear, hx - (float)s.overhangFront};
+    const float floorY = prof[0].y, archHalf = sqrtf(archR * archR - (floorY - archY) * (floorY - archY));
     struct Slab { float z0, z1; Color col; };
-    Slab slabs[3] = {{-w, -0.24f, look.paint}, {-0.24f, 0.24f, look.stripe}, {0.24f, w, look.paint}};
-    for (const Slab &sl : slabs) {
-      // the outer side panels
-      for (float z : {sl.z0, sl.z1}) {
-        if (std::fabs(std::fabs(z) - w) > 1e-3) continue;
-        for (size_t i = 1; i + 1 < prof.size(); i++)
-          mb.Tri(Vector3{prof[0].x, prof[0].y, z}, Vector3{prof[i].x, prof[i].y, z},
-                 Vector3{prof[i + 1].x, prof[i + 1].y, z}, Shade(look.paint, 0.92f));
-      }
-      // the faces around the profile
+    Slab slabs[5] = {{-w, -wellZ, look.paint}, {-wellZ, -0.24f, look.paint}, {-0.24f, 0.24f, look.stripe},
+                     {0.24f, wellZ, look.paint}, {wellZ, w, look.paint}};
+    for (int k = 0; k < 5; k++) {
+      const Slab &sl = slabs[k];
       for (size_t i = 0; i < prof.size(); i++) {
         Vector2 a = prof[i], b = prof[(i + 1) % prof.size()];
-        Color col = i == 0 ? dark : sl.col;
-        mb.Quad(Vector3{a.x, a.y, sl.z0}, Vector3{b.x, b.y, sl.z0}, Vector3{b.x, b.y, sl.z1}, Vector3{a.x, a.y, sl.z1}, col);
+        auto face = [&](float ax, float bx, Color col) {
+          mb.Quad(Vector3{ax, a.y, sl.z0}, Vector3{bx, b.y, sl.z0}, Vector3{bx, b.y, sl.z1}, Vector3{ax, a.y, sl.z1}, col);
+        };
+        if (i > 0) face(a.x, b.x, sl.col);
+        else if (k > 0 && k < 4) face(a.x, b.x, dark);
+        else {   // the floor stops at the wheel wells
+          face(-hx, archX[0] - archHalf, dark);
+          face(archX[0] + archHalf, archX[1] - archHalf, dark);
+          face(archX[1] + archHalf, hx, dark);
+        }
+      }
+    }
+    // outer side panels, as vertical strips between the arches / floor and the top edge
+    auto topY = [&](float x) {
+      for (size_t i = 2; i + 1 < prof.size(); i++) {
+        Vector2 f = prof[i], r = prof[i + 1];   // the top edge runs front to rear
+        if (x >= r.x) return r.y + (f.y - r.y) * (x - r.x) / (f.x - r.x);
+      }
+      return prof.back().y;
+    };
+    const int archSides = 16;
+    const float archStart = asinf((floorY - archY) / archR), archSweep = PI - 2 * archStart;
+    auto archPoint = [&](int arch, int i, float r) {
+      float t = archStart + archSweep * i / archSides;
+      return Vector2{archX[arch] - r * cosf(t), archY + r * sinf(t)};
+    };
+    std::vector<Vector2> lower;   // lower edge of the panel, rear to front
+    lower.push_back({-hx, floorY});
+    for (int arch = 0; arch < 2; arch++)
+      for (int i = 0; i <= archSides; i++) lower.push_back(archPoint(arch, i, archR));
+    lower.push_back({hx, floorY});
+    for (size_t i = 2; i < prof.size(); i++) {   // split where the top edge bends
+      for (size_t j = 1; j < lower.size(); j++) {
+        Vector2 l = lower[j - 1], r = lower[j];
+        if (prof[i].x <= l.x + 1e-4f || prof[i].x >= r.x - 1e-4f) continue;
+        float y = l.y + (r.y - l.y) * (prof[i].x - l.x) / (r.x - l.x);
+        lower.insert(lower.begin() + j, Vector2{prof[i].x, y});
+        break;
+      }
+    }
+    const Color well{16, 16, 18, 255};
+    for (float side : {-1.0f, 1.0f}) {
+      float z = side * w, zi = side * wellZ, zt = side * (w + 0.006f);
+      for (size_t j = 1; j < lower.size(); j++) {
+        Vector2 l = lower[j - 1], r = lower[j];
+        mb.Quad(Vector3{l.x, l.y, z}, Vector3{r.x, r.y, z}, Vector3{r.x, topY(r.x), z}, Vector3{l.x, topY(l.x), z},
+                Shade(look.paint, 0.92f));
+      }
+      for (int arch = 0; arch < 2; arch++) {
+        for (int i = 0; i < archSides; i++) {
+          Vector2 p = archPoint(arch, i, archR), q = archPoint(arch, i + 1, archR);
+          Vector2 po = archPoint(arch, i, archR + 0.03f), qo = archPoint(arch, i + 1, archR + 0.03f);
+          mb.Quad(Vector3{p.x, p.y, z}, Vector3{q.x, q.y, z}, Vector3{q.x, q.y, zi}, Vector3{p.x, p.y, zi}, well);
+          mb.Tri(Vector3{archX[arch], floorY, zi}, Vector3{p.x, p.y, zi}, Vector3{q.x, q.y, zi}, well);
+          mb.Quad(Vector3{p.x, p.y, zt}, Vector3{q.x, q.y, zt}, Vector3{qo.x, qo.y, zt}, Vector3{po.x, po.y, zt}, dark);
+        }
       }
     }
     // cabin: glass sides, painted roof
@@ -289,7 +255,7 @@ void main() {
       }
       // body: box centre offset, raised, tilted by load transfer about the centre of gravity
       float centre = (float)(s.BodyFront() - s.BodyRear()) / 2;
-      Matrix b = MatrixTranslate(centre, 0.02f, 0);
+      Matrix b = MatrixTranslate(centre, kBodyLift, 0);
       b = MatrixMultiply(b, MatrixTranslate(0, -(float)s.cgHeight, 0));
       b = MatrixMultiply(b, MatrixRotateZ((float)-car.BodyPitch()));
       b = MatrixMultiply(b, MatrixRotateX((float)car.BodyRoll()));
@@ -330,10 +296,14 @@ void main() {
   {
   public:
     Shader shader{};
-    std::vector<Model> models;
+    // What to draw (see graphics.h).
+    int treeLevel = 3;
+    bool shadows = true, trackside = true;
     Vector3 centre{0, 0, 0};
     float radius = 300;
-    Color sky{158, 196, 228, 255}, horizon{214, 228, 236, 255};
+    // The fog fades to the colour of the sky at the horizon, so far mountains melt into it.
+    Color sky{104, 160, 214, 255}, horizon{208, 224, 236, 255};
+    Landscape land;
 
     void Build(const Track &t, uint32_t seed)
     {
@@ -353,27 +323,33 @@ void main() {
       centre = To3(mid);
       radius = (float)((hi - lo).Length() / 2 + t.wallOffset);
 
-      std::mt19937 rng(seed * 7919u + 17u);
-      AddModel(BuildGround(t, lo, hi));
-      AddModel(BuildRoad(t));
-      AddModel(BuildWalls(t));
-      AddModel(BuildScenery(t, mid, rng));
+      double reach = 0;
+      for (const TrackPoint &p : t.points) reach = std::max(reach, (p.pos - mid).Length());
+      land.centre = mid;
+      land.inner = reach + 250;
+      land.seed = seed * 7919u + 5u;
+
+      SceneryBuilder scenery(t, land, seed * 7919u + 17u);
+      for (const Mesh &m : {BuildMountains(land), BuildRoad(t), BuildWalls(t)}) Add({m});
+      for (const ScenePart &p : scenery.Build()) Add(p);
     }
 
     void Unload()
     {
-      for (Model &m : models) UnloadModel(m);
-      models.clear();
+      for (Item &i : m_items) UnloadModel(i.model);
+      m_items.clear();
       UnloadShader(shader);
     }
 
     // Per-frame lighting uniforms; call before drawing in BeginMode3D.
     void SetCamera(const Camera3D &cam, bool orthographic)
     {
-      Vector3 sun = Vector3Normalize(Vector3{-0.45f, -0.8f, -0.35f});
+      m_cam = cam;
+      m_ortho = orthographic;
+      Vector3 sun = SunDirection();
       float view[3] = {cam.position.x, cam.position.y, cam.position.z};
       float fog[3] = {horizon.r / 255.0f, horizon.g / 255.0f, horizon.b / 255.0f};
-      float density = orthographic ? 0.0f : 0.0011f;
+      float density = orthographic ? 0.0f : 0.00048f;
       SetShaderValue(shader, m_locSun, &sun, SHADER_UNIFORM_VEC3);
       SetShaderValue(shader, m_locView, view, SHADER_UNIFORM_VEC3);
       SetShaderValue(shader, m_locFog, fog, SHADER_UNIFORM_VEC3);
@@ -382,39 +358,123 @@ void main() {
 
     void Draw()
     {
-      for (Model &m : models) DrawModel(m, Vector3{0, 0, 0}, 1, WHITE);
+      auto pass = [&](ScenePart::Kind kind) {
+        for (const Item &i : m_items) {
+          if (i.part.kind != kind || i.part.tier > treeLevel || (i.part.optional && !trackside) || !InView(i)) continue;
+          DrawModel(i.model, Vector3{0, 0, 0}, 1, WHITE);
+        }
+      };
+      pass(ScenePart::Solid);
+      rlDrawRenderBatchActive();
+      rlDisableDepthMask();
+      pass(ScenePart::Decal);
+      if (shadows) pass(ScenePart::Shadow);
+      rlDrawRenderBatchActive();
+      rlEnableDepthMask();
     }
 
-    void DrawSky()
+    // Sky dome around the camera; call first in BeginMode3D, with back-face culling off.
+    // Unlike a gradient on the screen its horizon stays put when the camera pitches.
+    void DrawSky(Vector3 eye)
     {
-      DrawRectangleGradientV(0, 0, GetScreenWidth(), GetScreenHeight(), sky, horizon);
+      const int around = 32, rings = 10;
+      const float r = 100;
+      rlDrawRenderBatchActive();
+      rlDisableDepthMask();
+      rlBegin(RL_TRIANGLES);
+      auto put = [&](int i, int j) {
+        // rings are closer together near the horizon, where the colour changes fastest
+        float el = j < 0 ? -0.5f * PI : 0.5f * PI * powf((float)j / rings, 1.8f), az = 2 * PI * i / around;
+        Color c = ColorLerp(horizon, sky, j < 0 ? 0.0f : 1 - expf(-3.2f * sinf(el)));
+        rlColor4ub(c.r, c.g, c.b, 255);
+        rlVertex3f(eye.x + r * cosf(el) * cosf(az), eye.y + r * sinf(el), eye.z + r * cosf(el) * sinf(az));
+      };
+      for (int j = -1; j < rings; j++) {
+        for (int i = 0; i < around; i++) {
+          put(i, j); put(i + 1, j); put(i + 1, j + 1);
+          put(i, j); put(i + 1, j + 1); put(i, j + 1);
+        }
+      }
+      rlEnd();
+      rlDrawRenderBatchActive();
+      rlEnableDepthMask();
     }
 
   private:
+    struct Item
+    {
+      ScenePart part;
+      Model model;
+      Vector3 centre;   // bounding sphere
+      float radius;
+    };
+    std::vector<Item> m_items;
+    Camera3D m_cam{};
+    bool m_ortho = false;
     int m_locSun = -1, m_locView = -1, m_locFog = -1, m_locFogDensity = -1;
 
-    void AddModel(Mesh mesh)
+    void Add(const ScenePart &part)
     {
-      Model m = LoadModelFromMesh(mesh);
+      Model m = LoadModelFromMesh(part.mesh);
       m.materials[0].shader = shader;
-      models.push_back(m);
+      BoundingBox b = GetMeshBoundingBox(part.mesh);
+      m_items.push_back({part, m, Vector3Scale(Vector3Add(b.min, b.max), 0.5f), Vector3Distance(b.min, b.max) / 2});
     }
 
-    static Mesh BuildGround(const Track &t, Vec2 lo, Vec2 hi)
+    // Sphere against the cone around the picture (top view: against the circle around it).
+    bool InView(const Item &s) const
+    {
+      Vector3 d = Vector3Subtract(s.centre, m_cam.position);
+      float aspect = std::max(16.0f / 9, (float)GetScreenWidth() / std::max(1, GetScreenHeight()));
+      if (m_ortho) return std::hypot(d.x, d.z) < s.radius + 0.5f * m_cam.fovy * std::hypot(1.0f, aspect);
+      float dist = Vector3Length(d);
+      if (dist <= s.radius) return true;
+      Vector3 view = Vector3Normalize(Vector3Subtract(m_cam.target, m_cam.position));
+      float half = atanf(tanf(m_cam.fovy * DEG2RAD / 2) * std::hypot(1.0f, aspect));
+      float angle = acosf(std::clamp(Vector3DotProduct(d, view) / dist, -1.0f, 1.0f));
+      return angle < half + asinf(s.radius / dist);
+    }
+
+    // Hills and mountains: a polar grid over the landscape, finer near the circuit.
+    static Mesh BuildMountains(const Landscape &land)
     {
       MeshBuilder mb;
-      const double tile = 25, margin = 600;
-      int x0 = (int)std::floor((lo.x - margin) / tile), x1 = (int)std::ceil((hi.x + margin) / tile);
-      int y0 = (int)std::floor((lo.y - margin) / tile), y1 = (int)std::ceil((hi.y + margin) / tile);
-      for (int i = x0; i < x1; i++) {
-        for (int j = y0; j < y1; j++) {
-          Color c = ((i + j) & 1) ? Color{98, 158, 74, 255} : Color{108, 168, 80, 255};
-          Vector3 a = To3(Vec2(i * tile, j * tile), -0.03), b = To3(Vec2((i + 1) * tile, j * tile), -0.03);
-          Vector3 cc = To3(Vec2((i + 1) * tile, (j + 1) * tile), -0.03), d = To3(Vec2(i * tile, (j + 1) * tile), -0.03);
-          mb.Quad(a, b, cc, d, c);
+      const int around = 300, rings = 34;
+      auto point = [&](int i, int j) {
+        i %= around;
+        double f = (double)j / rings;
+        double r = land.inner + land.depth * (0.35 * f + 0.65 * f * f);
+        double a = 2 * kPi * i / around;
+        if (j > 0) {   // shift the points about, or the facets line up in rows
+          double cell = land.depth / rings * (0.35 + 1.3 * f);
+          a += (ValueNoise(i * 1.7, j * 1.3, land.seed + 7) - 0.5) * 2 * kPi / around * 0.8;
+          r += (ValueNoise(i * 1.3, j * 1.7, land.seed + 8) - 0.5) * cell * 0.8;
+        }
+        Vec2 p = land.centre + Vec2(std::cos(a), std::sin(a)) * r;
+        return To3(p, land.Height(p) - 0.06);
+      };
+      auto facet = [&](Vector3 a, Vector3 b, Vector3 c) {
+        Vector3 mid = Vector3Scale(Vector3Add(Vector3Add(a, b), c), 1 / 3.0f);
+        Vector3 n = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a)));
+        float flat = std::fabs(n.y);   // 1: level ground
+        double patch = FractalNoise(From3(mid) * (1 / 140.0), 2, false, land.seed + 31) - 0.5;
+        double h = mid.y + patch * 90;   // the zones have ragged borders
+        const Color grass{103, 160, 77, 255}, meadow{118, 156, 78, 255}, forest{58, 104, 62, 255};
+        const Color rock{124, 122, 120, 255}, snow{240, 244, 250, 255};
+        auto blend = [&](double from, double to) { return (float)Landscape::Rise(h, from, to); };
+        Color col = ColorLerp(grass, meadow, (float)std::clamp(patch + 0.5, 0.0, 1.0));
+        col = ColorLerp(col, forest, blend(20, 60));
+        col = ColorLerp(col, rock, std::max(blend(210, 300), 0.8f * (float)Landscape::Rise(0.80 - flat, 0, 0.12)));
+        if (flat > 0.70f) col = ColorLerp(col, snow, blend(330, 390));   // steep faces stay bare
+        mb.Tri(a, b, c, col);
+      };
+      for (int j = 0; j < rings; j++) {
+        for (int i = 0; i < around; i++) {
+          Vector3 a = point(i, j), b = point(i + 1, j), c = point(i + 1, j + 1), d = point(i, j + 1);
+          if ((i + j) & 1) { facet(a, b, c); facet(a, c, d); }
+          else { facet(a, b, d); facet(b, c, d); }
         }
       }
-      (void)t;
       return mb.Build();
     }
 
@@ -504,97 +564,6 @@ void main() {
     }
 
     // Is a ground point at least `clear` metres from every part of the track centre line?
-    static bool Clear(const Track &t, Vec2 p, double clear)
-    {
-      for (size_t i = 0; i < t.points.size(); i += 2) {
-        Vec2 d = t.points[i].pos - p;
-        if (Dot(d, d) < clear * clear) return false;
-      }
-      return true;
-    }
-
-    static void Tree(MeshBuilder &mb, Vector3 base, float scale, Color leaf)
-    {
-      mb.Cylinder(base, 0.25f * scale, 0.2f * scale, 1.6f * scale, 6, Color{110, 78, 50, 255}, false);
-      mb.Cylinder(Vector3{base.x, base.y + 1.2f * scale, base.z}, 2.0f * scale, 0.0f, 3.4f * scale, 7, leaf, false);
-      mb.Cylinder(Vector3{base.x, base.y + 2.8f * scale, base.z}, 1.5f * scale, 0.0f, 2.8f * scale, 7, Shade(leaf, 1.1f), false);
-    }
-
-    static Mesh BuildScenery(const Track &t, Vec2 mid, std::mt19937 &rng)
-    {
-      MeshBuilder mb;
-      std::uniform_real_distribution<double> u(0.0, 1.0);
-      double reach = 0;
-      for (const TrackPoint &p : t.points) reach = std::max(reach, (p.pos - mid).Length());
-
-      // grandstand and gantry at the start line, on whichever side has room
-      Vec2 tan;
-      Vec2 start = t.PointAt(0, 0, &tan);
-      Vec2 nrm(-tan.y, tan.x);
-      for (double side : {-1.0, 1.0}) {
-        Vec2 c = start + nrm * (side * (t.wallOffset + 9));
-        bool ok = true;
-        for (double along = -30; along <= 30 && ok; along += 10)
-          ok = Clear(t, c + tan * along, t.wallOffset + 3);
-        if (!ok) continue;
-        float yaw = (float)std::atan2(tan.y, tan.x);
-        for (int step = 0; step < 5; step++) {
-          Vec2 sc = c + nrm * (side * step * 1.3);
-          mb.OrientedBox(To3(sc), 28, 0.65f, 0, 0.6f + step * 0.7f, yaw, Color{150, 150, 158, 255});
-          for (double along = -27; along <= 27; along += 0.9) {
-            if (u(rng) < 0.25) continue;
-            static const Color shirts[6] = {{220, 60, 60, 255}, {60, 90, 200, 255}, {240, 200, 60, 255},
-                                            {240, 240, 240, 255}, {60, 160, 90, 255}, {40, 40, 40, 255}};
-            Vec2 pp = sc + tan * along + nrm * (side * 0.2);
-            mb.OrientedBox(To3(pp), 0.22f, 0.18f, 0.6f + step * 0.7f, 1.15f + step * 0.7f, yaw, shirts[rng() % 6]);
-          }
-        }
-        // roof on posts
-        Vec2 rc = c + nrm * (side * 2.6);
-        mb.OrientedBox(To3(rc), 29, 4.2f, 5.6f, 5.8f, yaw, Color{230, 230, 235, 255});
-        for (double along : {-28.0, 0.0, 28.0})
-          mb.OrientedBox(To3(c + nrm * (side * 5.5) + tan * along), 0.15f, 0.15f, 0, 5.6f, yaw, Color{90, 90, 96, 255});
-        break;
-      }
-      {
-        // gantry over the start line
-        float yaw = (float)std::atan2(tan.y, tan.x);
-        for (double side : {-1.0, 1.0})
-          mb.OrientedBox(To3(start + nrm * (side * (t.halfWidth + 2.2))), 0.25f, 0.25f, 0, 6.5f, yaw, Color{60, 60, 66, 255});
-        int cells = 16;
-        double span = 2 * (t.halfWidth + 2.2);
-        for (int k = 0; k < cells; k++) {
-          for (int row = 0; row < 2; row++) {
-            Vec2 pc = start + nrm * (-span / 2 + span * (k + 0.5) / cells);
-            Color c = ((k + row) & 1) ? Color{20, 20, 20, 255} : Color{245, 245, 245, 255};
-            mb.OrientedBox(To3(pc), 0.2f, (float)(span / cells / 2), 5.6f + row * 0.45f, 6.05f + row * 0.45f, yaw, c);
-          }
-        }
-      }
-      // trees: clumps outside the walls, sparser further out
-      static const Color leaves[4] = {{58, 120, 60, 255}, {70, 138, 64, 255}, {48, 104, 58, 255}, {92, 140, 62, 255}};
-      int placed = 0;
-      for (int attempt = 0; attempt < 6000 && placed < 450; attempt++) {
-        double ang = u(rng) * 2 * kPi, r = reach * 0.15 + (reach + 220) * std::sqrt(u(rng));
-        Vec2 p = mid + Vec2(std::cos(ang), std::sin(ang)) * r;
-        if (!Clear(t, p, t.wallOffset + 6)) continue;
-        Tree(mb, To3(p), (float)(0.8 + 0.7 * u(rng)), leaves[rng() % 4]);
-        placed++;
-      }
-      // distant mountains (the fog turns them blue-grey)
-      double far = reach + 700;
-      int peaks = 48;
-      for (int k = 0; k < peaks; k++) {
-        double a0 = 2 * kPi * k / peaks, a1 = 2 * kPi * (k + 1) / peaks, am = (a0 + a1) / 2;
-        double h = 70 + 140 * u(rng);
-        Vec2 p0 = mid + Vec2(std::cos(a0), std::sin(a0)) * far, p1 = mid + Vec2(std::cos(a1), std::sin(a1)) * far;
-        Vec2 pm = mid + Vec2(std::cos(am), std::sin(am)) * (far + 60);
-        Color c = (k % 2) ? Color{104, 124, 116, 255} : Color{92, 112, 108, 255};
-        mb.Tri(To3(p0, -1), To3(p1, -1), To3(pm, h), c);
-        mb.Tri(To3(p0 + (p0 - mid) * 0.08, -1), To3(p0, -1), To3(pm, h * 0.7), Shade(c, 0.9f));
-      }
-      return mb.Build();
-    }
   };
 }
 

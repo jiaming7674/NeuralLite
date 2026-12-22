@@ -20,6 +20,9 @@
 #include "racer/render3d.h"
 #include "racer/effects.h"
 #include "racer/camera.h"
+#include "racer/graphics.h"
+#include "racer/layout.h"
+#include "racer/tags.h"
 #include "racer/sensors.h"
 #include "racer/hud.h"
 #include "racer/race_env.h"
@@ -31,11 +34,26 @@ using namespace Racer;
 // Usage:
 //   run                  drive on the standard circuit against scripted bots
 //   run --track N        random circuit N instead (same N, same track)
+//   run --track oval     1200 m straights and 80 m corners (oval-cw: clockwise)
 //   run --bots N         number of scripted opponents (default 3)
+//   run --graphics low|medium|high   picture quality for this run (default: as set in the G menu)
 //   run --spectate       no player car: watch the bots (god view)
 //   run --check          physics, track, collision and RL-environment checks (exit code = failures)
 //   run --train N        train the TD3 driver for N decisions (--stage 1|2, --resume, --seed S,
 //                        --hidden H, --noise X, --demo N, --model P); keeps the best checkpoint
+//       --from P             start from model P (default: the previous stage's)
+//       --critic-warmup N    critic-only decisions first
+//       --oval-share X       share of episodes on ovals
+//       --hard-starts X      share of starts at tight corners (fast, or stopped with a pedal down)
+//       --drift-scale X  --straight-steer X  --straight-yaw X  --time-penalty X
+//       --crash-impulse X  --crash-penalty X      reward overrides
+//       --hairpin-share X    share of the ovals that have 15..50 m corners
+//       --episode-time S  --start-speed V   shorter episodes; random starts up to V m/s
+//       --anchor W  --anchor-end W          stay close to the starting actor (td3.h)
+//       --actor-lr X  --target-noise X  --eval-tracks N
+//       --smooth X  --saturation X                actor regularisation (td3.h)
+//   run --dagger N       imitate the scripted bot for N rounds (DAgger) from a fresh network ->
+//                        models/racer_base[_sN]; --dagger-steps N per round, --bot-skill X
 //   run --eval N         drive the saved model N tracks (standard + held-out), --laps L
 //   run --eval-bot N     the scripted bot through the same environment, for comparison
 // Keys are listed on screen (H hides the help).
@@ -297,6 +315,24 @@ int RunChecks()
     check(valid == 20, "random tracks valid (of 20)", valid);
     printf("       random track lengths %.0f .. %.0f m\n", minLen, maxLen);
     check(repeat, "same seed gives the same track", 1);
+    for (bool cw : {false, true}) {
+      Track t = Track::Oval(1200, 80, cw);
+      double straight = 0, smallest = 1e9, largest = 0;
+      bool sign = true;
+      for (const TrackPoint &p : t.points) {
+        double x = std::fabs(p.pos.x);
+        if (x < 590) straight = std::max(straight, std::fabs(p.curvature));
+        if (x > 620) {
+          double r = 1.0 / std::max(1e-9, std::fabs(p.curvature));
+          smallest = std::min(smallest, r);
+          largest = std::max(largest, r);
+          sign = sign && (p.curvature > 0) != cw;
+        }
+      }
+      check(t.Valid() && std::fabs(t.length - (2400 + 2 * kPi * 80)) < 5, cw ? "oval cw valid, length (m)" : "oval ccw valid, length (m)", t.length);
+      check(straight < 1e-3, "  curvature on its straights (1/m)", straight);
+      check(sign && smallest > 77 && largest < 83, "  corner radius 80 m, right direction (smallest, m)", smallest);
+    }
 
     double worstS = 0, worstLat = 0;
     for (int i = 0; i < (int)std1.points.size(); i += 7) {
@@ -404,8 +440,8 @@ int RunChecks()
   // 14. The scripted driver laps the tracks without touching the walls.
   {
     printf("[bot laps]\n");
-    for (int k = 0; k <= 5; k++) {
-      World w(k == 0 ? Track::Standard() : Track::Random(k));
+    for (int k = 0; k <= 7; k++) {
+      World w(k == 0 ? Track::Standard() : k <= 5 ? Track::Random(k) : Track::Oval(1200, 80, k == 7));
       w.AddCar();
       w.cars[0].tcsAssist = w.cars[0].absAssist = true;
       w.cars[0].allowReverse = false;
@@ -419,7 +455,7 @@ int RunChecks()
       const CarStatus &st = w.status[0];
       char what[96];
       snprintf(what, sizeof what, "%s %d: %d lap(s), best %.1f s, wall impulse (N s)",
-               k == 0 ? "standard" : "random", k, st.lap, st.bestLap);
+               k == 0 ? "standard" : k <= 5 ? "random" : "oval", k, st.lap, st.bestLap);
       check(st.lap >= target && st.wallImpulseTotal == 0, what, st.wallImpulseTotal);
     }
   }
@@ -475,7 +511,7 @@ int RunChecks()
       }
     }
     check(env.Observe().size() == kObservationSize && finite && worst <= 2.0,
-          "observation size 50, finite, |value| <= 2 (largest)", worst);
+          "observation size 56, finite, |value| <= 2 (largest)", worst);
     Controls c = ActionToControls(ControlsToAction(Controls{-0.4, 0, 0.7}));
     check(std::fabs(c.steer + 0.4) < 1e-12 && c.throttle == 0 && std::fabs(c.brake - 0.7) < 1e-12,
           "action <-> controls round trip (brake)", c.brake);
@@ -544,6 +580,146 @@ int RunChecks()
             "random starts inside walls with recovery & drift modes", recoveryStarts + driftStarts);
     }
 
+    // hard starts: inside the walls, both kinds, the preloaded pedals visible to the policy,
+    // and none of them hopeless (the bot drives on from nearly all)
+    {
+      RaceEnvConfig hcfg = cfg;
+      hcfg.stage = 2;
+      hcfg.hardStarts = 1.0;
+      RaceEnv henv(hcfg, 29);
+      BotDriver hbot;
+      bool inside = true, visible = true;
+      int fast = 0, stopped = 0, gas = 0, brake = 0, crashed = 0;
+      for (int e = 0; e < 100; e++) {
+        henv.Reset();
+        const CarStatus &hst = henv.world.status[0];
+        inside = inside && std::fabs(hst.lateral) < henv.world.track.wallOffset - 1.5;
+        (henv.world.cars[0].Speed() > 5 ? fast : stopped)++;
+        gas += henv.pedals.out.throttle > 0;
+        brake += henv.pedals.out.brake > 0;
+        Eigen::RowVectorXd o = henv.Observe();
+        visible = visible && o(46) == henv.pedals.out.throttle && o(47) == henv.pedals.out.brake;
+        if (henv.world.cars[0].Speed() > 5) {
+          RaceEnv::StepResult hr;
+          for (int k = 0; k < 120 && !hr.terminal; k++) hr = henv.Step(ControlsToAction(hbot.Drive(henv.world, 0)));
+          crashed += hr.terminal;
+        }
+      }
+      check(inside && visible && fast > 30 && stopped > 30 && gas > 10 && brake > 10,
+            "hard starts of 100: arriving fast", fast);
+      check(crashed <= fast / 10, "  of those the bot fails to take", crashed);
+    }
+
+    // ovals in the training pool: drawn at about their share, both directions
+    {
+      RaceEnvConfig ocfg = cfg;
+      ocfg.ovalShare = 0.5;
+      ocfg.hairpinShare = 0.5;
+      RaceEnv oenv(ocfg, 23);
+      int left = 0, right = 0;
+      bool valid = true;
+      for (const Track &t : oenv.Ovals()) valid = valid && t.Valid();
+      for (int e = 0; e < 200; e++) {
+        oenv.Reset();
+        for (size_t i = 0; i < oenv.Ovals().size(); i++)
+          if (oenv.world.track.length == oenv.Ovals()[i].length) (i % 2 ? right : left)++;
+      }
+      check(valid && left > 25 && right > 25 && left + right > 70 && left + right < 130,
+            "oval episodes of 200 at share 0.5, both directions", left + right);
+    }
+
+    // weaving on a straight costs reward; the same inputs in a corner don't
+    {
+      RaceEnvConfig wcfg = one;
+      wcfg.stage = 2;
+      wcfg.straightSteer = 0.2;
+      wcfg.straightYaw = 0.2;
+      RaceEnv wenv(wcfg, 3);
+      wenv.ResetOn(Track::Oval(1200, 80), false);
+      const Track &tr = wenv.world.track;
+      auto cost = [&](int idx) {
+        const TrackPoint &p = tr.At(idx);
+        wenv.world.Place(0, p.pos, std::atan2(p.tangent.y, p.tangent.x));
+        wenv.world.cars[0].SetVelocity(p.tangent * 20.0, 0.5);
+        double s = 0;
+        for (auto &t : ComputeStepRewardTerms(wenv.world.cars[0], wenv.world.status[0], tr, wcfg, 1.0, 0, 0.5, 0, 0))
+          if (t.first == "straight" || t.first == "sway") s += t.second;
+        return s;
+      };
+      double onStraight = cost(200), inCorner = cost((1160 + 120) / 2);
+      check(std::fabs(onStraight + 0.1) < 1e-9 && inCorner == 0, "steering and swaying on a straight is penalised", onStraight);
+    }
+
+    // a model with fewer state values loads into a wider agent and acts the same
+    {
+      RL::Td3Config nc;
+      nc.stateSize = 4; nc.actionSize = 2; nc.hidden = 8;
+      RL::Td3Agent narrow(nc);
+      const std::string tmp = "bin/check_widen";
+      narrow.Save(tmp);
+      nc.stateSize = 7;
+      RL::Td3Agent wide(nc);
+      bool loaded = wide.Load(tmp);
+      Eigen::RowVectorXd s4 = Neural::Core::RandomMatrix(1, 4, -1, 1), s7 = Neural::Core::RandomMatrix(1, 7, -1, 1);
+      s7.head(4) = s4;
+      Eigen::RowVectorXd a = narrow.Act(s4, false);
+      double diff = loaded ? (a - wide.Act(s7, false)).cwiseAbs().maxCoeff() + std::fabs(narrow.Q(s4, a) - wide.Q(s7, a)) : 1;
+      for (const char *part : {"_actor", "_critic1", "_critic2"}) std::remove((tmp + part).c_str());
+      check(loaded && diff < 1e-12, "a 4-value model acts the same in a 7-value agent", diff);
+    }
+
+    // actor regularisation frees a saturated actor (its Q gradient is ~0 there)
+    {
+      Neural::Core::Seed(1);
+      RL::Td3Config tc;
+      tc.stateSize = 2; tc.actionSize = 1; tc.hidden = 16; tc.batchSize = 32; tc.warmup = 64;
+      tc.actorSmooth = 0.1; tc.actorSaturation = 0.01;
+      RL::Td3Agent a(tc);
+      Eigen::MatrixXd S = Neural::Core::RandomMatrix(256, 2, -1, 1);
+      Eigen::MatrixXd A = Eigen::MatrixXd::Constant(256, 1, 0.9999);
+      a.PretrainActor(S, A, 300, 3e-3, 32);
+      auto mean = [&]() { double m = 0; for (int i = 0; i < 64; i++) m += std::atanh(std::min(1 - 1e-12, std::fabs(a.Act(S.row(i), false)(0)))) / 64; return m; };
+      double before = mean();
+      for (int i = 0; i < 256; i++) a.Remember({S.row(i), A.row(i), 0.0, S.row((i + 1) % 256), false});
+      for (int i = 0; i < 1500; i++) a.Train();
+      double after = mean();
+      check(before > 3.0 && after < before - 0.3 && std::isfinite(after), "saturated actor is pulled back (|z| after)", after);
+      printf("       |z| before %.2f\n", before);
+    }
+
+    // finishing every track beats not finishing, also with many tracks
+    {
+      EvalSummary all, most;
+      all.tracks.resize(22);
+      most.tracks.resize(22);
+      all.finished = 22; all.completion = 1.0; all.lapTimeSum = 1100;
+      most.finished = 21; most.completion = 0.99; most.lapTimeSum = 900;
+      check(all.Score(2, 0) > most.Score(2, 0) + 100, "score: 22 of 22 tracks beats 21 of 22 (margin)", all.Score(2, 0) - most.Score(2, 0));
+    }
+
+    // the anchor holds an actor whose critics are still random, where plain TD3 drifts away
+    {
+      auto drift = [](double weight) {
+        Neural::Core::Seed(3);
+        RL::Td3Config tc;
+        tc.stateSize = 3; tc.actionSize = 2; tc.hidden = 16; tc.batchSize = 32; tc.warmup = 64; tc.anchorWeight = weight;
+        RL::Td3Agent a(tc);
+        a.SetAnchor();
+        Eigen::MatrixXd S = Neural::Core::RandomMatrix(128, 3, -1, 1), A(128, 2);
+        for (int i = 0; i < 128; i++) {
+          A.row(i) = a.Act(S.row(i), false);
+          a.Remember({S.row(i), A.row(i), S(i, 0), S.row((i + 1) % 128), false});
+        }
+        for (int i = 0; i < 1000; i++) a.Train();
+        double d = 0;
+        for (int i = 0; i < 128; i++) d += (a.Act(S.row(i), false) - A.row(i)).cwiseAbs().mean() / 128;
+        return d;
+      };
+      double free = drift(0), held = drift(5);
+      check(held < 0.15 && held < 0.5 * free, "anchored actor stays near its start (mean action change)", held);
+      printf("       without the anchor %.3f\n", free);
+    }
+
     // drift reward: positive in a corner with matching slip, zero on a straight or reversed slip
     {
       RaceEnvConfig dcfg = one;
@@ -587,6 +763,8 @@ namespace
   struct GuiOptions
   {
     long trackSeed = -1;   // -1: the standard circuit
+    int oval = 0;          // 1: the oval, -1: clockwise
+    TrainOptions reward;   // reward overrides, so the AI panel shows what a model was trained on
     int bots = 3;
     bool spectate = false;
     bool startAi = false;  // --ai: start with the loaded TD3 model driving the player car
@@ -595,6 +773,8 @@ namespace
     std::string shot;      // --shot FILE: save a screenshot after a few seconds and quit
     int shotCam = -1;      // --cam N: start in camera mode N (0 god, 1 chase, 2 top)
     double shotTime = 6.0;
+    int graphics = -1;     // --graphics low|medium|high: this preset instead of the saved settings
+    bool menu = false;     // --menu: start with the graphics menu open
   };
 
   const Color kPaints[8] = {{200, 40, 45, 255}, {40, 90, 200, 255}, {240, 190, 40, 255}, {40, 160, 90, 255},
@@ -656,13 +836,14 @@ namespace
 
   struct ViewToggles
   {
-    bool hud = true, race = true, driver = true, tires = true, sensors = true, pip = true, trails = true, rays = false;
+    bool hud = true, trails = true, rays = false;
   };
 }
 
 int RunGui(const GuiOptions &opt)
 {
-  SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE);
+  GraphicsSettings gfx = opt.graphics < 0 ? LoadGraphics() : GraphicsSettings::Preset(opt.graphics);
+  SetConfigFlags((gfx.antialias ? FLAG_MSAA_4X_HINT : 0) | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE);
   InitWindow(1440, 900, "Racer");
   SetTargetFPS(60);
   {
@@ -680,7 +861,7 @@ int RunGui(const GuiOptions &opt)
   }
   rlSetClipPlanes(0.3, 6000.0);
 
-  Track track = opt.trackSeed < 0 ? Track::Standard() : Track::Random((uint32_t)opt.trackSeed);
+  Track track = opt.oval ? Track::Oval(1200, 80, opt.oval < 0) : opt.trackSeed < 0 ? Track::Standard() : Track::Random((uint32_t)opt.trackSeed);
   World world(track);
   std::vector<BotDriver> bots;
   std::vector<std::string> names;
@@ -729,7 +910,10 @@ int RunGui(const GuiOptions &opt)
   std::string modelPrefix = FindRacerModel(opt.model);
   std::unique_ptr<RL::Td3Agent> aiAgent;
   std::string aiLabel;
-  if (!modelPrefix.empty()) {
+  if (!opt.model.empty() && modelPrefix.empty()) {
+    fprintf(stderr, "GUI: requested model %s_actor not found (AI disabled)\n", opt.model.c_str());
+  }
+  else if (!modelPrefix.empty()) {
     auto agent = std::make_unique<RL::Td3Agent>(RacerTd3Config(opt.hidden, 0.0));
     if (agent->Load(modelPrefix)) {
       agent->randomWarmup = false;
@@ -740,6 +924,7 @@ int RunGui(const GuiOptions &opt)
     }
   }
   RaceEnvConfig aiRewardCfg = StageConfig(modelPrefix.find("_c2") != std::string::npos ? 2 : 1);
+  opt.reward.Apply(aiRewardCfg);
   PedalRamp aiPedals;
   Controls aiTarget;
   bool aiActive = false;
@@ -799,30 +984,60 @@ int RunGui(const GuiOptions &opt)
   float uiManual = 1.0f;
 
   KeyboardDriver keyboard;
-  CameraRig rig, pipRig;
+  CameraRig rig, pipRig(50);   // the small picture needs a closer top view
   rig.mode = player >= 0 ? CamMode::Chase : CamMode::God;
   if (opt.shotCam >= 0) rig.mode = (CamMode)opt.shotCam;
   int selected = player >= 0 ? player : 0;
   std::vector<double> stuck(world.cars.size(), 0.0);
   std::vector<Controls> controls(world.cars.size());
   ViewToggles show;
+  // Open panels per camera mode: in the god and top views the road runs in every direction,
+  // so the two large analysis panels start closed there.
+  PanelToggles panelSets[3];
+  for (CamMode m : {CamMode::God, CamMode::Top}) panelSets[(int)m].tires = panelSets[(int)m].sensors = false;
   bool paused = false, help = false;
+  GraphicsMenu menu;
+  menu.open = opt.menu;
+  RenderTexture2D sceneTex{};   // the 3D view when it is drawn below full resolution
+  long frameCount = 0;
   double accum = 0;
+  // Poses to draw: the cars moved on by the time the fixed physics steps have not covered
+  // yet. Without it a car advances a varying number of steps per frame and shakes at speed.
+  std::vector<Vehicle> shown = world.cars;
+  NameTags nameTags;
+
+  // Copies a rendered view to the screen as it is. Shadows and smoke leave the texture partly
+  // transparent, so with blending on, whatever is behind it would shine through.
+  auto drawView = [](const RenderTexture2D &view, Rectangle dst) {
+    rlDrawRenderBatchActive();
+    rlDisableColorBlend();
+    DrawTexturePro(view.texture, Rectangle{0, 0, (float)view.texture.width, (float)-view.texture.height}, dst, Vector2{0, 0}, 0, WHITE);
+    rlDrawRenderBatchActive();
+    rlEnableColorBlend();
+  };
 
   // Everything in the 3D world, for the main view and the picture-in-picture.
   auto drawWorld = [&](const Camera3D &cam, bool ortho, bool overlays, const SensorReading *rays) {
+    // road, verge and grass lie centimetres apart: from high up a further near plane keeps
+    // enough depth precision to tell them apart
+    rlSetClipPlanes(std::clamp(cam.position.y * 0.1, 0.3, 20.0), 6000.0);
     BeginMode3D(cam);
     rlDisableBackfaceCulling();   // meshes are lit two-sided; winding does not matter
     scene.SetCamera(cam, ortho);
+    if (!ortho) scene.DrawSky(cam.position);
+    scene.treeLevel = gfx.trees;
+    scene.shadows = gfx.shadows == 2;
+    scene.trackside = gfx.trackside != 0;
     scene.Draw();
     fx.DrawGround();
     if (overlays && show.trails) trails.Draw();
-    for (size_t i = 0; i < world.cars.size(); i++) DrawCarShadow(world.cars[i]);
-    for (size_t i = 0; i < world.cars.size(); i++) models[i].Draw(world.cars[i]);
+    if (gfx.shadows > 0)
+      for (size_t i = 0; i < world.cars.size(); i++) DrawCarShadow(shown[i]);
+    for (size_t i = 0; i < world.cars.size(); i++) models[i].Draw(shown[i]);
     fx.DrawParticles(cam);
-    if (rays) DrawRays3D(world.cars[selected], *rays);
+    if (rays) DrawRays3D(shown[selected], *rays);
     if (overlays) {
-      Vector3 p = To3(world.cars[selected].Position(), 0.05);
+      Vector3 p = To3(shown[selected].Position(), 0.05);
       DrawCircle3D(p, 3.4f, Vector3{1, 0, 0}, 90, Color{255, 230, 80, 255});
       DrawCircle3D(p, 3.5f, Vector3{1, 0, 0}, 90, Color{255, 230, 80, 255});
     }
@@ -838,22 +1053,27 @@ int RunGui(const GuiOptions &opt)
     if (IsKeyPressed(KEY_TAB)) selected = (selected + 1) % (int)world.cars.size();
     if (IsKeyPressed(KEY_HOME)) rig.ShowWholeTrack(world.track);
     if (IsKeyPressed(KEY_P)) paused = !paused;
+    if (IsKeyPressed(KEY_G)) menu.open = !menu.open;
+    frameCount++;
     if (IsKeyPressed(KEY_H) || IsKeyPressed(KEY_F1)) help = !help;
     bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
     if (ctrl && IsKeyPressed(KEY_EQUAL)) { uiManual = std::min(3.0f, Ui::UiScale() * 1.1f); uiAuto = false; }
     if (ctrl && IsKeyPressed(KEY_MINUS)) { uiManual = std::max(0.5f, Ui::UiScale() / 1.1f); uiAuto = false; }
     if (ctrl && IsKeyPressed(KEY_ZERO)) uiAuto = true;
     if (!ctrl && IsKeyPressed(KEY_ZERO)) show.hud = !show.hud;
-    if (IsKeyPressed(KEY_ONE)) show.race = !show.race;
-    if (IsKeyPressed(KEY_TWO)) show.driver = !show.driver;
-    if (IsKeyPressed(KEY_THREE)) show.tires = !show.tires;
-    if (IsKeyPressed(KEY_FOUR)) show.sensors = !show.sensors;
-    if (IsKeyPressed(KEY_FIVE)) show.pip = !show.pip;
+    PanelToggles &panels = panelSets[(int)rig.mode];
+    if (IsKeyPressed(KEY_ONE)) panels.race = !panels.race;
+    if (IsKeyPressed(KEY_TWO)) panels.driver = !panels.driver;
+    if (IsKeyPressed(KEY_THREE)) panels.tires = !panels.tires;
+    if (IsKeyPressed(KEY_FOUR)) panels.sensors = !panels.sensors;
+    if (IsKeyPressed(KEY_FIVE)) panels.pip = !panels.pip;
     if (IsKeyPressed(KEY_SIX)) show.trails = !show.trails;
     if (IsKeyPressed(KEY_SEVEN)) show.rays = !show.rays;
     if (IsKeyPressed(KEY_R)) {
       world.Respawn(player >= 0 ? player : selected);
       keyboard.Reset();
+      rig.Snap();
+      pipRig.Snap();
       if (aiActive && player >= 0) {
         aiPedals.Reset();
         aiSubstep = 0;
@@ -863,7 +1083,9 @@ int RunGui(const GuiOptions &opt)
       }
     }
     if (player >= 0) {
-      if (aiAgent && rig.mode != CamMode::God && IsKeyPressed(KEY_A)) setAiActive(!aiActive);
+      // A pans the god and top views, so only I works there
+      bool aiKey = IsKeyPressed(KEY_I) || (rig.mode == CamMode::Chase && IsKeyPressed(KEY_A));
+      if (aiAgent && aiKey) setAiActive(!aiActive);
       Vehicle &pc = world.cars[player];
       if (IsKeyPressed(KEY_T)) pc.tcsAssist = !pc.tcsAssist;
       if (IsKeyPressed(KEY_B)) pc.absAssist = !pc.absAssist;
@@ -873,7 +1095,7 @@ int RunGui(const GuiOptions &opt)
       if (!ctrl && IsKeyPressed(KEY_EQUAL)) pc.spec.cgHeight = std::min(pc.spec.cgHeight + 0.05, 1.0);
       pc.UpdateGeometry();
     }
-    if ((rig.mode == CamMode::God || rig.mode == CamMode::Top) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+    if (!menu.open && (rig.mode == CamMode::God || rig.mode == CamMode::Top) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
       Vec2 g;
       if (rig.MouseGround(g)) {
         double best = 8.0;
@@ -907,7 +1129,7 @@ int RunGui(const GuiOptions &opt)
     }
 
     // ---- simulate ----
-    if (!paused) {
+    if (!paused && !(menu.open && opt.shot.empty())) {   // the arrow keys are the menu's while it is open
       accum += frame;
       while (accum >= kPhysicsDt) {
         if (player >= 0 && aiActive && opt.shot.empty()) {
@@ -941,7 +1163,8 @@ int RunGui(const GuiOptions &opt)
       trails.Update(world);
       telemetry.Record(world, selected);
     }
-    rig.Update(world, selected, frame, true);
+    shown = world.cars;
+    for (Vehicle &c : shown) c.SetPose(c.Position() + c.Velocity() * accum, c.Yaw() + c.YawRate() * accum);
     const AiInfo &panelAi = (selected == player && aiActive) ? aiInfo : noAi;
     const SensorConfig &panelSensorCfg = (selected == player && aiActive) ? aiSensorCfg : sensorCfg;
     SensorReading sensors = ReadSensors(world, selected, panelSensorCfg);
@@ -950,20 +1173,34 @@ int RunGui(const GuiOptions &opt)
     float ui = uiAuto ? std::clamp(std::min(GetScreenWidth() / 1440.0f, GetScreenHeight() / 900.0f), 0.6f, 3.0f)
                       : uiManual;
     Ui::SetUiScale(ui);
+    int sw = (int)(GetScreenWidth() / ui), sh = (int)(GetScreenHeight() / ui);   // logical size
+    const PanelLayout layout = LayoutPanels(panels, show.hud, (float)sw, (float)sh, (int)world.cars.size(),
+                                            SensorPanelHeight(panelAi));
+    rig.SetFreeArea(layout.free, (float)sw, (float)sh);
+    rig.Update(shown, selected, frame, !menu.open);
+    const Rectangle menuBox = GraphicsMenu::Place((float)sw, (float)sh);
+    Vector2 mouse = GetMousePosition();
+    if (menu.Update(gfx, menuBox, Vector2{mouse.x / ui, mouse.y / ui}) && !SaveGraphics(gfx))
+      TraceLog(LOG_WARNING, "could not save %s", GraphicsFile());
     int pipW = (int)std::lround(400 * ui), pipH = (int)std::lround(225 * ui);
+    bool drawPip = gfx.picture == 1 || frameCount % 2 == 0;
     if (pipTex.texture.width != pipW || pipTex.texture.height != pipH) {
+      drawPip = true;
       if (pipTex.id) UnloadRenderTexture(pipTex);
       pipTex = LoadRenderTexture(pipW, pipH);
     }
 
     // picture-in-picture: chase view of the selected car, or a close top view in chase mode
-    bool pip = show.hud && show.pip;
+    bool pip = show.hud && panels.pip;
     if (pip) {
-      pipRig.mode = rig.mode == CamMode::Chase ? CamMode::Top : CamMode::Chase;
-      pipRig.Update(world, selected, frame, false);
+      CamMode pipMode = rig.mode == CamMode::Chase ? CamMode::Top : CamMode::Chase;
+      drawPip = drawPip || pipMode != pipRig.mode;
+      pipRig.mode = pipMode;
+      pipRig.Update(shown, selected, frame, false);
+    }
+    if (pip && drawPip) {
       BeginTextureMode(pipTex);
       ClearBackground(scene.horizon);
-      DrawRectangleGradientV(0, 0, pipTex.texture.width, pipTex.texture.height, scene.sky, scene.horizon);
       drawWorld(pipRig.cam, pipRig.mode == CamMode::Top, pipRig.mode == CamMode::Top, nullptr);
       EndTextureMode();
     }
@@ -972,69 +1209,68 @@ int RunGui(const GuiOptions &opt)
     std::vector<int> order = world.Standings();
     std::vector<int> place(world.cars.size());
     for (size_t k = 0; k < order.size(); k++) place[order[k]] = (int)k + 1;
-    int sw = (int)(GetScreenWidth() / ui), sh = (int)(GetScreenHeight() / ui);   // logical size
+
+    auto drawMain = [&] {
+      ClearBackground(scene.horizon);
+      drawWorld(rig.cam, rig.mode == CamMode::Top, rig.mode != CamMode::Chase, show.rays ? &sensors : nullptr);
+    };
+    const bool reduced = gfx.Scale() < 1;
+    if (reduced) {   // draw small, then stretch over the window; the panels stay sharp
+      int w = std::max(1, (int)(GetScreenWidth() * gfx.Scale())), h = std::max(1, (int)(GetScreenHeight() * gfx.Scale()));
+      if (sceneTex.texture.width != w || sceneTex.texture.height != h) {
+        if (sceneTex.id) UnloadRenderTexture(sceneTex);
+        sceneTex = LoadRenderTexture(w, h);
+        SetTextureFilter(sceneTex.texture, TEXTURE_FILTER_BILINEAR);
+      }
+      BeginTextureMode(sceneTex);
+      drawMain();
+      EndTextureMode();
+    }
 
     BeginDrawing();
-    ClearBackground(scene.horizon);
-    scene.DrawSky();
-    drawWorld(rig.cam, rig.mode == CamMode::Top, rig.mode != CamMode::Chase, show.rays ? &sensors : nullptr);
+    if (reduced) drawView(sceneTex, Rectangle{0, 0, (float)GetScreenWidth(), (float)GetScreenHeight()});
+    else drawMain();
     Camera2D hudCam{};
     hudCam.zoom = ui;
     BeginMode2D(hudCam);
 
-    // name tags
-    for (size_t i = 0; i < world.cars.size(); i++) {
-      if (rig.mode == CamMode::Chase && (int)i == selected) continue;
-      Vector3 head = To3(world.cars[i].Position(), 2.4);
-      if (rig.mode != CamMode::Top) {
-        Vector3 toCar = Vector3Subtract(head, rig.cam.position), view = Vector3Subtract(rig.cam.target, rig.cam.position);
-        if (Vector3DotProduct(toCar, view) <= 0) continue;   // behind the camera
-      }
-      Vector2 sp = GetWorldToScreen(head, rig.cam);
-      sp = Vector2{sp.x / ui, sp.y / ui};
-      const char *tag = TextFormat("%d %s", place[i], names[i].c_str());
-      int tw = Ui::Measure(tag, 16);
-      Color bg = (int)i == selected ? Color{255, 210, 60, 220} : Color{0, 0, 0, 150};
-      DrawRectangle((int)sp.x - tw / 2 - 4, (int)sp.y - 20, tw + 8, 20, bg);
-      Ui::DrawT(tag, (int)sp.x - tw / 2, (int)sp.y - 18, 16, (int)i == selected ? BLACK : RAYWHITE);
-    }
+    nameTags.Draw(shown, names, place, selected, rig.mode == CamMode::Chase ? selected : -1, rig.cam, ui, frame);
 
     if (show.hud) {
-      float standH = 34.0f + 20.0f * world.cars.size();
-      if (show.race) DrawRacePanel(Rectangle{10, 10, 330, 400}, world, selected, names[selected], place[selected], minimap, colors);
-      DrawStandings(Rectangle{(float)sw - 230, 10, 220, standH}, world, selected, names, colors);
+      if (panels.race) DrawRacePanel(layout.race, world, selected, names[selected], place[selected], minimap, colors);
+      DrawStandings(layout.standings, world, selected, names, colors);
       if (pip) {
-        Rectangle dst{(float)sw - 760, 10, 400, 225};
+        Rectangle dst = layout.pip;
         DrawRectangle((int)dst.x - 3, (int)dst.y - 3, (int)dst.width + 6, (int)dst.height + 6, Color{12, 16, 22, 200});
-        DrawTexturePro(pipTex.texture, Rectangle{0, 0, (float)pipW, (float)-pipH}, dst, Vector2{0, 0}, 0, WHITE);
+        drawView(pipTex, dst);
         Ui::DrawT(TextFormat("%s  %s", names[selected].c_str(), CamModeName(pipRig.mode)), (int)dst.x + 6,
                  (int)(dst.y + dst.height - 18), 14, RAYWHITE);
       }
-      if (show.sensors) DrawSensorPanel(Rectangle{(float)sw - 340, standH + 20, 330, SensorPanelHeight(panelAi)},
-                                        sensors, panelSensorCfg, panelAi);
-      if (show.driver) DrawDriverPanel(Rectangle{10, (float)sh - 290, 440, 280}, world.cars[selected], telemetry, false);
-      if (show.tires) DrawTirePanel(Rectangle{(float)sw - 530, (float)sh - 310, 520, 300}, world.cars[selected],
-                                    world.status[selected], telemetry);
+      if (panels.sensors) DrawSensorPanel(layout.sensors, sensors, panelSensorCfg, panelAi);
+      if (panels.driver) DrawDriverPanel(layout.driver, world.cars[selected], telemetry, false);
+      if (panels.tires) DrawTirePanel(layout.tires, world.cars[selected], world.status[selected], telemetry);
     }
+    menu.Draw(gfx, menuBox);
     if (paused) Ui::DrawT("PAUSED", sw / 2 - 60, 20, 30, RED);
-    if (help) {
+    if (help && !menu.open) {
       const char *lines[] = {
         "DRIVE    arrows (hold Down at a stop to reverse)   Shift fine control   R back on track",
-        "         A AI driver (chase/top)   T traction control   B ABS   [ ] CG back/fwd   - = CG height",
-        "CAMERA   C god / chase / top   Tab or click: select car   Z auto-frame / follow   Home whole track",
-        "         god view: right-drag orbit, wheel zoom, WASD / middle-drag pan",
-        "PANELS   0 all   1 race   2 driver   3 tires   4 AI view   5 picture-in-picture",
+        "         I AI driver (or A in chase view)   T traction control   B ABS   [ ] CG back/fwd   - = CG height",
+        "CAMERA   C god / chase / top   Tab or click: select car   Z follow car   Home whole track",
+        "         god/top: wheel zoom, WASD / middle-drag pan   god: right-drag orbit, X all cars",
+        "PANELS   0 all   1 race   2 driver   3 tires   4 AI view   5 picture   (1-5 kept per view)",
         "         6 speed trails   7 sensor rays in 3D        P pause   H help",
+        "GRAPHICS G menu: trees, shadows, resolution ... (what costs FPS)",
         "UI SIZE  Ctrl + =  larger   Ctrl + -  smaller   Ctrl + 0  fit to window",
       };
-      int n = 7, bw = 860, bh = 28 * n + 50;
+      int n = 8, bw = 860, bh = 28 * n + 50;
       Rectangle r{(float)(sw - bw) / 2, (float)(sh - bh) / 2, (float)bw, (float)bh};
       Ui::Box(r, "KEYS");
       for (int k = 0; k < n; k++) Ui::DrawT(lines[k], (int)r.x + 20, (int)r.y + 36 + 28 * k, 18, RAYWHITE);
     }
     else {
-      const char *hint = "H: keys";
-      Ui::DrawT(hint, sw / 2 - Ui::Measure(hint, 16) / 2, sh - 22, 16, Color{255, 255, 255, 160});
+      const char *hint = "H: keys   G: graphics";
+      Ui::DrawT(hint, sw / 2 + 40 - Ui::Measure(hint, 16), sh - 22, 16, Color{255, 255, 255, 160});
     }
     Ui::DrawT(TextFormat("%d FPS   UI %.0f%%", GetFPS(), ui * 100), sw / 2 + 60, sh - 22, 16, Color{120, 220, 120, 200});
     EndMode2D();
@@ -1047,6 +1283,7 @@ int RunGui(const GuiOptions &opt)
 
   Ui::UnloadUiFonts();
   if (pipTex.id) UnloadRenderTexture(pipTex);
+  if (sceneTex.id) UnloadRenderTexture(sceneTex);
   fx.Unload();
   for (CarModel &m : models) m.Unload();
   scene.Unload();
@@ -1058,7 +1295,7 @@ int main(int argc, char **argv)
 {
   GuiOptions opt;
   TrainOptions train;
-  int mode = 0;          // 0 GUI, 1 train, 2 eval, 3 eval bot
+  int mode = 0;          // 0 GUI, 1 train, 2 eval, 3 eval bot, 4 imitate the bot
   long count = 0;
   int laps = 2;
   for (int i = 1; i < argc; i++) {
@@ -1066,6 +1303,9 @@ int main(int argc, char **argv)
     else if (strcmp(argv[i], "--train") == 0 && i + 1 < argc) { mode = 1; train.steps = atol(argv[++i]); }
     else if (strcmp(argv[i], "--eval") == 0 && i + 1 < argc) { mode = 2; count = atol(argv[++i]); }
     else if (strcmp(argv[i], "--eval-bot") == 0 && i + 1 < argc) { mode = 3; count = atol(argv[++i]); }
+    else if (strcmp(argv[i], "--dagger") == 0 && i + 1 < argc) { mode = 4; count = atol(argv[++i]); }
+    else if (strcmp(argv[i], "--dagger-steps") == 0 && i + 1 < argc) train.daggerSteps = std::max(100L, atol(argv[++i]));
+    else if (strcmp(argv[i], "--bot-skill") == 0 && i + 1 < argc) train.botSkill = atof(argv[++i]);
     else if (strcmp(argv[i], "--laps") == 0 && i + 1 < argc) laps = atoi(argv[++i]);
     else if (strcmp(argv[i], "--stage") == 0 && i + 1 < argc) train.stage = atoi(argv[++i]);
     else if (strcmp(argv[i], "--resume") == 0) train.resume = true;
@@ -1074,18 +1314,57 @@ int main(int argc, char **argv)
     else if (strcmp(argv[i], "--noise") == 0 && i + 1 < argc) train.noise = atof(argv[++i]);
     else if (strcmp(argv[i], "--demo") == 0 && i + 1 < argc) train.demoSteps = atol(argv[++i]);
     else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) train.model = argv[++i];
-    else if (strcmp(argv[i], "--track") == 0 && i + 1 < argc) opt.trackSeed = atol(argv[++i]);
+    else if (strcmp(argv[i], "--from") == 0 && i + 1 < argc) train.from = argv[++i];
+    else if (strcmp(argv[i], "--critic-warmup") == 0 && i + 1 < argc) train.criticWarmup = atol(argv[++i]);
+    else if (strcmp(argv[i], "--oval-share") == 0 && i + 1 < argc) train.ovalShare = atof(argv[++i]);
+    else if (strcmp(argv[i], "--hard-starts") == 0 && i + 1 < argc) train.hardStarts = atof(argv[++i]);
+    else if (strcmp(argv[i], "--mid-drift-starts") == 0 && i + 1 < argc) train.midDriftStarts = atof(argv[++i]);
+    else if (strcmp(argv[i], "--hairpin-share") == 0 && i + 1 < argc) train.hairpinShare = atof(argv[++i]);
+    else if (strcmp(argv[i], "--episode-time") == 0 && i + 1 < argc) train.episodeTime = atof(argv[++i]);
+    else if (strcmp(argv[i], "--start-speed") == 0 && i + 1 < argc) train.startSpeed = atof(argv[++i]);
+    else if (strcmp(argv[i], "--anchor") == 0 && i + 1 < argc) train.anchor = atof(argv[++i]);
+    else if (strcmp(argv[i], "--anchor-end") == 0 && i + 1 < argc) train.anchorEnd = atof(argv[++i]);
+    else if (strcmp(argv[i], "--corner-anchor") == 0 && i + 1 < argc) train.cornerAnchor = atof(argv[++i]);
+    else if (strcmp(argv[i], "--corner-noise") == 0 && i + 1 < argc) train.cornerNoise = atof(argv[++i]);
+    else if (strcmp(argv[i], "--drift-demo") == 0 && i + 1 < argc) train.driftDemo = argv[++i];
+    else if (strcmp(argv[i], "--drift-demo-steps") == 0 && i + 1 < argc) train.driftDemoSteps = atol(argv[++i]);
+    else if (strcmp(argv[i], "--drift-bc-epochs") == 0 && i + 1 < argc) train.driftBcEpochs = atoi(argv[++i]);
+    else if (strcmp(argv[i], "--actor-lr") == 0 && i + 1 < argc) train.actorLr = atof(argv[++i]);
+    else if (strcmp(argv[i], "--target-noise") == 0 && i + 1 < argc) train.targetNoise = atof(argv[++i]);
+    else if (strcmp(argv[i], "--eval-tracks") == 0 && i + 1 < argc) train.evalCount = std::max(1, atoi(argv[++i]));
+    else if (strcmp(argv[i], "--drift-scale") == 0 && i + 1 < argc) train.driftScale = atof(argv[++i]);
+    else if (strcmp(argv[i], "--drift-min-speed") == 0 && i + 1 < argc) train.driftMinSpeed = atof(argv[++i]);
+    else if (strcmp(argv[i], "--drift-curvature") == 0 && i + 1 < argc) train.driftMinCurvature = atof(argv[++i]);
+    else if (strcmp(argv[i], "--straight-steer") == 0 && i + 1 < argc) train.straightSteer = atof(argv[++i]);
+    else if (strcmp(argv[i], "--straight-yaw") == 0 && i + 1 < argc) train.straightYaw = atof(argv[++i]);
+    else if (strcmp(argv[i], "--time-penalty") == 0 && i + 1 < argc) train.timePenalty = atof(argv[++i]);
+    else if (strcmp(argv[i], "--crash-impulse") == 0 && i + 1 < argc) train.crashImpulse = atof(argv[++i]);
+    else if (strcmp(argv[i], "--crash-penalty") == 0 && i + 1 < argc) train.crashPenalty = atof(argv[++i]);
+    else if (strcmp(argv[i], "--smooth") == 0 && i + 1 < argc) train.smooth = atof(argv[++i]);
+    else if (strcmp(argv[i], "--saturation") == 0 && i + 1 < argc) train.saturation = atof(argv[++i]);
+    else if (strcmp(argv[i], "--track") == 0 && i + 1 < argc) {
+      const char *t = argv[++i];
+      opt.oval = strcmp(t, "oval") == 0 ? 1 : strcmp(t, "oval-cw") == 0 ? -1 : 0;
+      if (!opt.oval) opt.trackSeed = atol(t);
+    }
     else if (strcmp(argv[i], "--bots") == 0 && i + 1 < argc) opt.bots = atoi(argv[++i]);
     else if (strcmp(argv[i], "--spectate") == 0) opt.spectate = true;
     else if (strcmp(argv[i], "--ai") == 0) opt.startAi = true;
+    else if (strcmp(argv[i], "--menu") == 0) opt.menu = true;
+    else if (strcmp(argv[i], "--graphics") == 0 && i + 1 < argc) {
+      std::string level = argv[++i];
+      opt.graphics = level == "low" ? 0 : (level == "medium" ? 1 : 2);
+    }
     else if (strcmp(argv[i], "--shot") == 0 && i + 1 < argc) opt.shot = argv[++i];
     else if (strcmp(argv[i], "--cam") == 0 && i + 1 < argc) opt.shotCam = atoi(argv[++i]);
     else if (strcmp(argv[i], "--shot-time") == 0 && i + 1 < argc) opt.shotTime = atof(argv[++i]);
   }
   opt.model = train.model;
   opt.hidden = train.hidden;
+  opt.reward = train;
   if (mode == 1) return TrainRacer(train);
   if (mode == 2) return EvalRacer(train, (int)std::max(1L, count), laps);
   if (mode == 3) { EvalBot((int)std::max(1L, count), laps); return 0; }
+  if (mode == 4) return TrainDagger(train, (int)std::max(1L, count));
   return RunGui(opt);
 }
