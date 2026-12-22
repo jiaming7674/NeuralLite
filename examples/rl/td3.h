@@ -5,6 +5,7 @@
 // Actions are handled in [-1, 1]; scale them to the environment's range yourself.
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <memory>
 #include <random>
@@ -23,6 +24,7 @@ namespace RL
     double reward;
     Eigen::RowVectorXd next_state;
     bool terminal;               // true end of the episode: no bootstrapping
+    double anchorScale = 1.0;    // per-transition multiplier on anchorWeight (1 = full, 0 = free)
   };
 
   struct Td3Config
@@ -42,6 +44,18 @@ namespace RL
     double targetNoise = 0.2;         // target policy smoothing noise std ...
     double targetNoiseClip = 0.5;     // ... clipped to this range
     int policyDelay = 2;              // critic updates per actor / target update
+
+    // Actor regularisation (0 = off, plain TD3). The critic is a poor teacher of smoothness:
+    // a policy can settle into chattering between the action limits, where tanh leaves
+    // almost no gradient to get out again.
+    double actorSmooth = 0.0;         // weight of |actor(s) - actor(s')|^2 (s' = the next state)
+    double actorSaturation = 0.0;     // weight of (|z| - saturationLimit)^2, z = input of the tanh
+    double saturationLimit = 2.5;     // tanh(2.5) = 0.987
+
+    // Fine-tuning without forgetting: weight of |actor(s) - anchor(s)|^2, where the anchor is
+    // a frozen copy of the actor taken by SetAnchor(). The Q term is then divided by the
+    // batch's mean |Q| (as in TD3+BC), so the weight means the same whatever the reward scale.
+    double anchorWeight = 0.0;
   };
 
 
@@ -71,6 +85,14 @@ namespace RL
 
     const Td3Config &Config() const { return m_cfg; }
 
+    // Freezes the current actor as the anchor (see Td3Config::anchorWeight).
+    void SetAnchor()
+    {
+      m_anchor.reset(BuildActor());
+      m_anchor->CopyParametersFrom(*m_actor);
+    }
+    void SetAnchorWeight(double w) { m_cfg.anchorWeight = w; }
+
     // Deterministic policy, or with Gaussian exploration noise (uniform random during warm-up).
     Eigen::RowVectorXd Act(const Eigen::RowVectorXd &state, bool explore)
     {
@@ -95,7 +117,7 @@ namespace RL
 
       const int n = m_cfg.batchSize, S = m_cfg.stateSize, A = m_cfg.actionSize;
       Eigen::MatrixXd states(n, S), actions(n, A), next_states(n, S);
-      Eigen::VectorXd rewards(n), notDone(n);
+      Eigen::VectorXd rewards(n), notDone(n), anchorScales(n);
       for (int i = 0; i < n; i++) {
         const ContinuousExperience &e = m_buffer.Sample();
         states.row(i) = e.state;
@@ -103,6 +125,7 @@ namespace RL
         next_states.row(i) = e.next_state;
         rewards(i) = e.reward;
         notDone(i) = e.terminal ? 0.0 : 1.0;
+        anchorScales(i) = e.anchorScale;
       }
 
       // Target policy smoothing: clipped noise on the target actor's action.
@@ -134,10 +157,28 @@ namespace RL
       // Deterministic policy gradient: maximise Q1(s, actor(s)).
       // dL/dQ = -1/n for L = -mean(Q); the critic passes it back to its action inputs
       // (without updating itself), and the actor back-propagates that into its weights.
-      Eigen::MatrixXd pi = m_actor->PredictBatch(states);
-      m_critic[0]->PredictBatch(Concat(states, pi));
-      Eigen::MatrixXd dQ = Eigen::MatrixXd::Constant(n, 1, -1.0 / n);
+      Eigen::MatrixXd piNext;
+      if (m_cfg.actorSmooth > 0) piNext = m_actor->PredictBatch(next_states);
+      Eigen::MatrixXd pi = m_actor->PredictBatch(states);   // last: Backward() needs its inputs
+      Eigen::MatrixXd q = m_critic[0]->PredictBatch(Concat(states, pi));
+      const bool anchored = m_anchor && m_cfg.anchorWeight > 0;
+      double scale = anchored ? 1.0 / std::max(1e-3, q.cwiseAbs().mean()) : 1.0;
+      Eigen::MatrixXd dQ = Eigen::MatrixXd::Constant(n, 1, -scale / n);
       Eigen::MatrixXd dAction = m_critic[0]->InputGradient(dQ).rightCols(A);
+      if (anchored) dAction += (2 * m_cfg.anchorWeight / n) * (anchorScales.asDiagonal() * (pi - m_anchor->PredictBatch(states)));
+      if (m_cfg.actorSmooth > 0) {
+        Eigen::VectorXd smoothMask = notDone.cwiseProduct(anchorScales);
+        dAction += (2 * m_cfg.actorSmooth / n) * (smoothMask.asDiagonal() * (pi - piNext));
+      }
+      if (m_cfg.actorSaturation > 0) {
+        for (int i = 0; i < pi.size(); i++) {
+          double a = std::clamp(pi(i), -1 + 1e-12, 1 - 1e-12), z = std::atanh(a);
+          double excess = std::fabs(z) - m_cfg.saturationLimit;
+          // divided by tanh' = 1 - a^2, which back-propagation multiplies in again: the
+          // gradient arrives at z undiminished however saturated the output is
+          if (excess > 0) dAction(i) += 2 * m_cfg.actorSaturation / n * std::copysign(excess, z) / (1 - a * a);
+        }
+      }
       m_actor->Backward(dAction, m_cfg.actorLearningRate);
 
       m_actorTarget->SoftUpdateFrom(*m_actor, m_cfg.tau);
@@ -174,14 +215,18 @@ namespace RL
       m_critic[1]->SaveModel(prefix + "_critic2");
     }
 
+    // A model saved with a smaller state is widened: the new state values (appended at the
+    // end of the state) get zero weights, so it behaves as before until trained further.
     // Loads the actor (required) and the critics (optional, needed to keep training well).
     bool Load(const std::string &prefix)
     {
       Neural::Network *actor = LoadIfExists(prefix + "_actor");
       if (actor == nullptr) return false;
+      if (!WidenState(actor, 0)) { delete actor; return false; }
       m_actor.reset(actor);
       for (int i = 0; i < 2; i++) {
         Neural::Network *critic = LoadIfExists(prefix + "_critic" + std::to_string(i + 1));
+        if (critic && !WidenState(critic, m_cfg.actionSize)) { delete critic; critic = nullptr; }
         if (critic) m_critic[i].reset(critic);
       }
       UseAdam();
@@ -191,7 +236,7 @@ namespace RL
 
   private:
     Td3Config m_cfg;
-    std::unique_ptr<Neural::Network> m_actor, m_actorTarget;
+    std::unique_ptr<Neural::Network> m_actor, m_actorTarget, m_anchor;
     std::unique_ptr<Neural::Network> m_critic[2], m_criticTarget[2];
     ReplayBuffer<ContinuousExperience> m_buffer;
 
@@ -200,6 +245,22 @@ namespace RL
       Eigen::MatrixXd ab(a.rows(), a.cols() + b.cols());
       ab << a, b;
       return ab;
+    }
+
+    // Input rows are the state followed by `extra` other inputs (the critics' action).
+    bool WidenState(Neural::Network *net, int extra) const
+    {
+      auto *first = dynamic_cast<Neural::Fc_Layer *>(net->GetLayer(0));
+      if (!first) return false;
+      Eigen::MatrixXd w = first->Weights();
+      int have = (int)w.rows() - extra, want = m_cfg.stateSize;
+      if (have == want) return true;
+      if (have <= 0 || have > want) return false;
+      Eigen::MatrixXd wide = Eigen::MatrixXd::Zero(want + extra, w.cols());
+      wide.topRows(have) = w.topRows(have);
+      wide.bottomRows(extra) = w.bottomRows(extra);
+      first->SetWeights(wide);
+      return true;
     }
 
     static Neural::Network *LoadIfExists(const std::string &path)

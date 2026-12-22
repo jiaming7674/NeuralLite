@@ -11,7 +11,8 @@
 //      critics learn, so they know its values before they start steering it,
 //   3. TD3 proper; a greedy evaluation on held-out tracks every evalEvery steps keeps the
 //      best checkpoint.
-// Stage 2 starts from the stage 1 model (no demonstrations).
+// Stage 2 starts from the stage 1 model, or any model with --from (no demonstrations; the
+// critics still get a warm-up because the reward is not the one they were trained on).
 
 #include <chrono>
 #include <cstdio>
@@ -33,10 +34,53 @@ namespace Racer
     int hidden = 256;
     double noise = 0.1;
     long demoSteps = 20000;
-    long criticWarmup = 30000;
+    long criticWarmup = -1;    // < 0: auto (30000 fresh, 20000 from another model, 0 with --resume)
     int bcEpochs = 30;
     long evalEvery = 10000;
     std::string model;         // path prefix override
+    std::string from;          // start from this model instead of the previous stage's
+
+    // reward / track overrides (< 0: the stage's default)
+    double ovalShare = 0, driftScale = -1, straightSteer = -1, straightYaw = -1, timePenalty = -1;
+    double crashImpulse = -1, crashPenalty = -1;
+    double driftMinSpeed = -1, driftMinCurvature = -1;   // RaceEnvConfig drift gates (m/s, 1/m)
+    double hardStarts = 0;     // RaceEnvConfig::hardStarts
+    double midDriftStarts = -1; // RaceEnvConfig::midDriftStarts
+    double hairpinShare = 0;   // RaceEnvConfig::hairpinShare
+    double episodeTime = 0;    // s, 0: the stage's default
+    double startSpeed = 0;     // m/s, > 0: fastest random start, looking 300 m ahead
+    // fine-tuning close to the starting model (Td3Config::anchorWeight), falling linearly
+    double anchor = 0, anchorEnd = -1;   // anchorEnd < 0: constant
+    double cornerAnchor = 1.0; // anchorScale multiplier inside drift zones (InDriftZone)
+    double cornerNoise = -1;   // >= 0: exploration noise std inside drift zones
+    std::string driftDemo;     // optional teacher model prefix for corner-drift demonstrations
+    long driftDemoSteps = 30000;
+    int driftBcEpochs = 0;     // > 0: supervise actor on clean mixed-teacher demos before critic warm-up
+    double actorLr = 0, targetNoise = -1;
+    int evalCount = 10;        // tracks per evaluation during training
+
+    // imitation (TrainDagger)
+    long daggerSteps = 15000;  // decisions recorded per round
+    double botSkill = 1.0;     // of the bot that is imitated
+    double smooth = 0, saturation = 0;   // Td3Config::actorSmooth / actorSaturation
+
+    void Apply(RaceEnvConfig &c) const
+    {
+      c.ovalShare = ovalShare;
+      c.hardStarts = hardStarts;
+      c.midDriftStarts = midDriftStarts;
+      c.hairpinShare = hairpinShare;
+      if (episodeTime > 0) c.episodeTime = episodeTime;
+      if (startSpeed > 0) { c.startSpeedLimit = startSpeed; c.startHorizon = 300; }
+      if (driftScale >= 0) c.driftScale = driftScale;
+      if (straightSteer >= 0) c.straightSteer = straightSteer;
+      if (straightYaw >= 0) c.straightYaw = straightYaw;
+      if (timePenalty >= 0) c.timePenalty = timePenalty;
+      if (crashImpulse > 0) c.crashImpulse = crashImpulse;
+      if (crashPenalty > 0) c.crashPenalty = crashPenalty;
+      if (driftMinSpeed >= 0) c.driftMinSpeed = driftMinSpeed;
+      if (driftMinCurvature >= 0) c.driftMinCurvature = driftMinCurvature;
+    }
   };
 
   inline bool ModelFileExists(const std::string &path) { std::ifstream f(path); return (bool)f; }
@@ -50,16 +94,13 @@ namespace Racer
     return p;
   }
 
-  // The best model available for driving: --model, then stage 2, stage 1, pretrained.
+  // The best model available for driving: --model (strict, no silent fallback), else stage 2, stage 1, pretrained.
   inline std::string FindRacerModel(const std::string &preferred = "")
   {
-    std::vector<std::string> candidates;
-    if (!preferred.empty()) candidates.push_back(preferred);
+    if (!preferred.empty()) return ModelFileExists(preferred + "_actor") ? preferred : "";
     for (const char *p : {"models/racer_c2", "models/racer_c2_s3", "models/racer_c2_s2", "models/racer_c2_s1",
                           "models/racer_c1", "models/racer_c1_s1", "models/pretrained/racer_c2", "models/pretrained/racer_c1"})
-      candidates.push_back(p);
-    for (const std::string &p : candidates)
-      if (ModelFileExists(p + "_actor")) return p;
+      if (ModelFileExists(std::string(p) + "_actor")) return p;
     return "";
   }
 
@@ -101,6 +142,10 @@ namespace Racer
     double maxSlip = 0;        // rad
     double driftDistance = 0;  // quality-weighted corner drift distance (m)
     double topSpeed = 0;       // m/s
+    double minSpeed = 0;       // m/s, slowest after the launch (first 10 s)
+    // steering on straights above 15 m/s (sums over `straightSteps` decisions)
+    long straightSteps = 0, saturated = 0;                    // saturated: |steer| > 0.95
+    double sumSteer = 0, sumYaw = 0, sumSteerChange = 0;      // |steer|, |yaw rate|, |change of steer|
     const char *end = "";
   };
 
@@ -109,12 +154,19 @@ namespace Racer
     std::vector<TrackResult> tracks;
     int finished = 0, crashes = 0;
     double completion = 0, lapTimeSum = 0, wallImpulse = 0, driftDistance = 0;
+    double straightSteer = 0, straightYaw = 0, straightChange = 0, saturation = 0;   // means on straights
 
-    // Higher is better: finish everything cleanly first, then balance lap speed and corner drifting.
-    double Score(int stage) const
+    // Higher is better: finish everything cleanly first, then lap speed, and corner drifting
+    // as far as the reward asks for it (driftScale; 0.20 is worth 0.3 points per metre).
+    // Weaving on straights costs up to a few hundred points, so it can't win on lap time.
+    double Score(int stage, double driftScale = 0.20) const
     {
       double s = 100.0 * completion - 20.0 * crashes - wallImpulse / 1000.0;
-      if (stage >= 2 && finished == (int)tracks.size()) s += (1000.0 - lapTimeSum) + 0.3 * driftDistance;
+      if (stage >= 2) {
+        s -= 100.0 * straightSteer + 100.0 * straightYaw;
+        // the bonus must stay positive however many tracks there are, or not finishing would win
+        if (finished == (int)tracks.size()) s += (std::max(1000.0, 100.0 * tracks.size()) - lapTimeSum) + 1.5 * driftScale * driftDistance;
+      }
       return s;
     }
   };
@@ -130,11 +182,20 @@ namespace Racer
     return t;
   }
 
+  // Fixed ovals, reported apart from the list above so its numbers stay comparable.
+  inline std::vector<std::pair<std::string, Track>> OvalTracks()
+  {
+    return {{"oval ccw", Track::Oval(1200, 80, false)}, {"oval cw", Track::Oval(1200, 80, true)}};
+  }
+
   template <class Policy>
-  EvalSummary EvaluateRacer(Policy &&policy, const std::vector<std::pair<std::string, Track>> &tracks, int stage, int laps = 1)
+  EvalSummary EvaluateRacer(Policy &&policy, const std::vector<std::pair<std::string, Track>> &tracks, int stage, int laps = 1,
+                            double driftMinSpeed = -1, double driftMinCurvature = -1)
   {
     EvalSummary sum;
     RaceEnvConfig cfg = StageConfig(stage);
+    if (driftMinSpeed >= 0) cfg.driftMinSpeed = driftMinSpeed;
+    if (driftMinCurvature >= 0) cfg.driftMinCurvature = driftMinCurvature;
     cfg.randomStart = false;
     cfg.lapsToFinish = laps;
     cfg.trackPool = 0;
@@ -145,9 +206,11 @@ namespace Racer
       TrackResult tr;
       tr.name = nt.first;
       long n = 0, grass = 0;
-      double prevProgress = env.world.status[0].progress;
+      double prevProgress = env.world.status[0].progress, prevSteer = 0;
+      tr.minSpeed = 1e9;
       while (true) {
-        RaceEnv::StepResult r = env.Step(policy(env));
+        Eigen::RowVectorXd action = policy(env);
+        RaceEnv::StepResult r = env.Step(action);
         const CarStatus &st = env.world.status[0];
         const Vehicle &car = env.world.cars[0];
         n++;
@@ -159,6 +222,15 @@ namespace Racer
         prevProgress = st.progress;
         tr.driftDistance += DriftQuality(car, st, env.world.track, env.cfg) * dp;
         tr.topSpeed = std::max(tr.topSpeed, car.Speed());
+        if (env.Time() > 10) tr.minSpeed = std::min(tr.minSpeed, car.Speed());
+        if (car.Speed() > 15 && OnStraight(env.world.track, st.hint, env.cfg)) {
+          tr.straightSteps++;
+          tr.saturated += std::fabs(action(0)) > 0.95;
+          tr.sumSteer += std::fabs(action(0));
+          tr.sumYaw += std::fabs(car.YawRate());
+          tr.sumSteerChange += std::fabs(action(0) - prevSteer);
+        }
+        prevSteer = action(0);
         if (r.terminal || r.truncated) {
           tr.end = r.reason;
           tr.finished = st.lap >= laps;
@@ -179,23 +251,41 @@ namespace Racer
       sum.wallImpulse += tr.wallImpulse;
       sum.driftDistance += tr.driftDistance;
     }
+    long n = 0, saturated = 0;
+    for (const TrackResult &tr : sum.tracks) {
+      n += tr.straightSteps;
+      saturated += tr.saturated;
+      sum.straightSteer += tr.sumSteer;
+      sum.straightYaw += tr.sumYaw;
+      sum.straightChange += tr.sumSteerChange;
+    }
+    double inv = 1.0 / std::max(1L, n);
+    sum.straightSteer *= inv;
+    sum.straightYaw *= inv;
+    sum.straightChange *= inv;
+    sum.saturation = saturated * inv;
     return sum;
   }
 
-  inline EvalSummary EvaluateAgent(RL::Td3Agent &agent, const std::vector<std::pair<std::string, Track>> &tracks, int stage, int laps = 1)
+  inline EvalSummary EvaluateAgent(RL::Td3Agent &agent, const std::vector<std::pair<std::string, Track>> &tracks, int stage, int laps = 1,
+                                   double driftMinSpeed = -1, double driftMinCurvature = -1)
   {
-    return EvaluateRacer([&](RaceEnv &env) { return agent.Act(env.Observe(), false); }, tracks, stage, laps);
+    return EvaluateRacer([&](RaceEnv &env) { return agent.Act(env.Observe(), false); }, tracks, stage, laps, driftMinSpeed, driftMinCurvature);
   }
 
   inline void PrintEval(const EvalSummary &s)
   {
     for (const TrackResult &t : s.tracks) {
-      printf("  %-12s %-9s laps %4.2f  best lap %6.1f s  time %6.1f s  wall %7.0f N s  grass %4.1f%%  slip %4.2f rad  drift %5.0f m  top %5.1f km/h\n",
+      double inv = 1.0 / std::max(1L, t.straightSteps);
+      printf("  %-12s %-9s laps %4.2f  best lap %6.1f s  time %6.1f s  wall %7.0f N s  grass %4.1f%%  slip %4.2f rad  drift %5.0f m"
+             "  speed %3.0f..%3.0f km/h  straights: steer %.3f yaw %.3f\n",
              t.name.c_str(), t.end, t.completion, t.lapTime, t.time, t.wallImpulse, 100 * t.grassShare, t.maxSlip,
-             t.driftDistance, t.topSpeed * 3.6);
+             t.driftDistance, t.minSpeed < 1e8 ? t.minSpeed * 3.6 : 0.0, t.topSpeed * 3.6, t.sumSteer * inv, t.sumYaw * inv);
     }
     printf("  finished %d/%zu, crashes %d, completion %.0f%%, lap-time sum %.1f s, drift %.0f m, wall impulse %.0f N s\n",
            s.finished, s.tracks.size(), s.crashes, 100 * s.completion, s.lapTimeSum, s.driftDistance, s.wallImpulse);
+    printf("  on straights: mean |steer| %.3f, |yaw rate| %.3f rad/s, |steer change| %.3f per decision, steer saturated %.0f%%\n",
+           s.straightSteer, s.straightYaw, s.straightChange, 100 * s.saturation);
   }
 
   // ---- training ----
@@ -229,16 +319,96 @@ namespace Racer
 
   // One decision of the given action; stores the transition, resets at the episode's end.
   inline void EnvStep(RaceEnv &env, RL::Td3Agent &agent, const Eigen::RowVectorXd &state,
-                      const Eigen::RowVectorXd &action, EpisodeLog &log, double &startProgress)
+                      const Eigen::RowVectorXd &action, EpisodeLog &log, double &startProgress,
+                      double anchorScale = 1.0)
   {
     RaceEnv::StepResult r = env.Step(action);
-    agent.Remember({state, action, r.reward, env.Observe(), r.terminal});
+    agent.Remember({state, action, r.reward, env.Observe(), r.terminal, anchorScale});
     log.current += r.reward;
     if (r.terminal || r.truncated) {
       log.End(env.world.status[0].progress - startProgress, r.reason);
       env.Reset();
       startProgress = env.world.status[0].progress;
     }
+  }
+
+  // Mixed-teacher corner-drift demonstrations into the replay buffer: `teacher` drives in
+  // tight corners (InDriftZone) or while already sliding, `agent` (starting model) drives
+  // everywhere else. Crashed / wrong-way episodes are discarded so only clean trajectories
+  // enter the replay buffer and optional BC dataset `(states, actions)`.
+  inline long CollectDriftDemonstrations(RaceEnv &env, RL::Td3Agent &agent, RL::Td3Agent &teacher,
+                                         long targetSteps, double cornerAnchor, std::mt19937 &rng,
+                                         EpisodeLog &log, Eigen::MatrixXd &states, Eigen::MatrixXd &actions)
+  {
+    std::normal_distribution<double> cornerNoise(0, 0.05), baseNoise(0, 0.02);
+    states.resize(targetSteps, kObservationSize);
+    actions.resize(targetSteps, kActionSize);
+    struct PendingStep {
+      RL::ContinuousExperience exp;
+      Eigen::RowVectorXd label;
+      double driftDist;
+      bool usedTeacher;
+    };
+    std::vector<PendingStep> epBuf;
+    epBuf.reserve(600);
+
+    env.Reset();
+    double start = env.world.status[0].progress;
+    long kept = 0, teacherSteps = 0, keptEps = 0, discardedEps = 0;
+    long totalEnvSteps = 0, maxEnvSteps = std::max(targetSteps * 4, 20000L);
+    double driftDist = 0;
+
+    while (kept < targetSteps && totalEnvSteps < maxEnvSteps) {
+      Eigen::RowVectorXd s = env.Observe();
+      const CarStatus &st = env.world.status[0];
+      const Vehicle &car = env.world.cars[0];
+      bool driftZone = InDriftZone(env.world.track, st.hint, env.cfg);
+      bool useTeacher = driftZone || std::fabs(car.BodySlip()) > 0.12;
+      Eigen::RowVectorXd clean = useTeacher ? teacher.Act(s, false) : agent.Act(s, false);
+      Eigen::RowVectorXd a = clean;
+      auto &n = useTeacher ? cornerNoise : baseNoise;
+      for (int i = 0; i < kActionSize; i++) a(i) = Clamp(a(i) + n(rng), -1, 1);
+
+      double prevProg = st.progress;
+      RaceEnv::StepResult r = env.Step(a);
+      totalEnvSteps++;
+      double dp = std::max(0.0, env.world.status[0].progress - prevProg);
+      double stepDrift = dp < 20.0 ? DriftQuality(env.world.cars[0], env.world.status[0], env.world.track, env.cfg) * dp : 0.0;
+      epBuf.push_back({{s, a, r.reward, env.Observe(), r.terminal, driftZone ? cornerAnchor : 1.0},
+                       clean.cwiseMax(-0.97).cwiseMin(0.97), stepDrift, useTeacher});
+      log.current += r.reward;
+
+      if (r.terminal || r.truncated) {
+        std::string reason = r.reason;
+        bool bad = (reason == "crash" || reason == "wrong way" || reason == "stuck");
+        log.End(env.world.status[0].progress - start, r.reason);
+        if (!bad) {
+          keptEps++;
+          for (const auto &ps : epBuf) {
+            if (kept >= targetSteps) break;
+            agent.Remember(ps.exp);
+            states.row(kept) = ps.exp.state;
+            actions.row(kept) = ps.label;
+            driftDist += ps.driftDist;
+            teacherSteps += ps.usedTeacher;
+            kept++;
+          }
+        }
+        else {
+          discardedEps++;
+        }
+        epBuf.clear();
+        env.Reset();
+        start = env.world.status[0].progress;
+      }
+    }
+    if (kept < targetSteps) {
+      states.conservativeResize(kept, kObservationSize);
+      actions.conservativeResize(kept, kActionSize);
+    }
+    printf("  drift demo detail: kept %ld clean steps (%ld eps, discarded %ld crashed/bad eps), teacher %ld (%.0f%%), quality-weighted drift %.0f m\n",
+           kept, keptEps, discardedEps, teacherSteps, 100.0 * teacherSteps / std::max(1L, kept), driftDist);
+    return kept;
   }
 
   // Bot demonstrations into the buffer; returns the (state, action) pairs for cloning.
@@ -274,10 +444,20 @@ namespace Racer
     if (o.seed >= 0) Neural::Core::Seed((unsigned)o.seed);
     uint32_t envSeed = o.seed >= 0 ? 1000 + (uint32_t)o.seed : (uint32_t)std::random_device{}();
     std::mt19937 rng(envSeed + 7);
-    RaceEnv env(StageConfig(o.stage), envSeed);
-    RL::Td3Agent agent(RacerTd3Config(o.hidden, o.noise));
+    RaceEnvConfig envCfg = StageConfig(o.stage);
+    o.Apply(envCfg);
+    RaceEnv env(envCfg, envSeed);
+    RL::Td3Config agentCfg = RacerTd3Config(o.hidden, o.noise);
+    agentCfg.actorSmooth = o.smooth;
+    agentCfg.actorSaturation = o.saturation;
+    agentCfg.anchorWeight = o.anchor;
+    if (o.actorLr > 0) agentCfg.actorLearningRate = o.actorLr;
+    if (o.targetNoise >= 0) { agentCfg.targetNoise = o.targetNoise; agentCfg.targetNoiseClip = 2.5 * o.targetNoise; }
+    RL::Td3Agent agent(agentCfg);
     std::string prefix = RacerModelPrefix(o, o.stage);
-    auto evalTracks = EvalTracks(10);
+    auto evalTracks = EvalTracks(o.evalCount);
+    if (o.ovalShare > 0)
+      for (auto &t : OvalTracks()) evalTracks.push_back(t);
     EpisodeLog log;
     auto start = std::chrono::steady_clock::now();
     auto minutes = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / 60; };
@@ -285,6 +465,7 @@ namespace Racer
     // where to start from
     std::string from;
     if (o.resume) from = prefix;
+    else if (!o.from.empty()) from = o.from;
     else if (o.stage >= 2) from = RacerModelPrefix(o, o.stage - 1);
     bool fresh = from.empty();
     if (!fresh) {
@@ -298,6 +479,54 @@ namespace Racer
 
     printf("racer TD3, stage %d: %ld steps, obs %d, actions %d, hidden %d, noise %.2f -> %s_*\n", o.stage, o.steps,
            kObservationSize, kActionSize, o.hidden, o.noise, prefix.c_str());
+
+    printf("  rewards: drift %.3f, straight steer %.3f, straight yaw %.3f, time %.3f, crash at %.0f N s costs %.1f;"
+           " ovals %.0f%%, hard starts %.0f%%; actor smooth %.3f, saturation %.4f\n",
+           envCfg.DriftScale(), envCfg.StraightSteer(), envCfg.straightYaw, envCfg.TimePenalty(), envCfg.CrashImpulse(),
+           envCfg.CrashPenalty(), 100 * envCfg.ovalShare, 100 * envCfg.hardStarts, o.smooth, o.saturation);
+    if (o.anchor > 0) {
+      agent.SetAnchor();
+      printf("  anchored to the starting actor: weight %.2f -> %.2f (corner scale %.2f)\n", o.anchor,
+             o.anchorEnd >= 0 ? o.anchorEnd : o.anchor, o.cornerAnchor);
+    }
+    printf("  episodes %.0f s, actor lr %.1e, target noise %.2f, hairpin ovals %.0f%%, starts up to %.0f m/s", envCfg.episodeTime,
+           agentCfg.actorLearningRate, agentCfg.targetNoise, 100 * envCfg.hairpinShare, envCfg.startSpeedLimit);
+    if (envCfg.midDriftStarts >= 0) printf(", mid-drift starts %.0f%%", 100 * envCfg.midDriftStarts);
+    if (o.cornerNoise >= 0) printf(", corner noise %.2f", o.cornerNoise);
+    printf("\n");
+    if (!fresh) {
+      EvalSummary ev = EvaluateAgent(agent, evalTracks, o.stage, 1, o.driftMinSpeed, o.driftMinCurvature);
+      printf("start: fin %d/%zu crash %d laps %.1f s drift %.0f m wall %.0f | score %.1f\n", ev.finished, ev.tracks.size(), ev.crashes,
+             ev.lapTimeSum, ev.driftDistance, ev.wallImpulse, ev.Score(o.stage, envCfg.DriftScale()));
+    }
+    fflush(stdout);
+
+    if (!fresh && !o.driftDemo.empty() && o.driftDemoSteps > 0) {
+      RL::Td3Agent teacher(RacerTd3Config(o.hidden, 0.0));
+      if (!teacher.Load(o.driftDemo)) {
+        fprintf(stderr, "cannot load drift demo teacher %s_actor\n", o.driftDemo.c_str());
+        return 1;
+      }
+      teacher.randomWarmup = false;
+      printf("collecting %ld clean mixed corner-drift demo steps from %s...\n", o.driftDemoSteps, o.driftDemo.c_str());
+      Eigen::MatrixXd demoS, demoA;
+      long kept = CollectDriftDemonstrations(env, agent, teacher, o.driftDemoSteps, o.cornerAnchor, rng, log, demoS, demoA);
+      printf("drift demos done: %ld clean steps  [%.1f min]\n", kept, minutes());
+      if (o.driftBcEpochs > 0 && kept > 0) {
+        double bcLoss = agent.PretrainActor(demoS, demoA, o.driftBcEpochs, 5e-4);
+        printf("drift BC pretrain: %d epochs, mse %.4f  [%.1f min]\n", o.driftBcEpochs, bcLoss, minutes());
+        EvalSummary bcEv = EvaluateAgent(agent, evalTracks, o.stage, 1, o.driftMinSpeed, o.driftMinCurvature);
+        printf("after drift BC: fin %d/%zu crash %d compl %3.0f%% laps %.1f s drift %.0f m wall %.0f steer %.3f dSteer %.3f yaw %.3f sat %.0f%% | score %.1f\n",
+               bcEv.finished, bcEv.tracks.size(), bcEv.crashes, 100 * bcEv.completion, bcEv.lapTimeSum,
+               bcEv.driftDistance, bcEv.wallImpulse, bcEv.straightSteer, bcEv.straightChange,
+               bcEv.straightYaw, 100 * bcEv.saturation, bcEv.Score(o.stage, envCfg.DriftScale()));
+        EvalSummary bcOvals = EvaluateAgent(agent, OvalTracks(), o.stage, 1, o.driftMinSpeed, o.driftMinCurvature);
+        printf("after drift BC (ovals): fin %d/%zu laps %.1f s wall %.0f steer %.3f dSteer %.3f yaw %.3f sat %.0f%%\n",
+               bcOvals.finished, bcOvals.tracks.size(), bcOvals.lapTimeSum, bcOvals.wallImpulse,
+               bcOvals.straightSteer, bcOvals.straightChange, bcOvals.straightYaw, 100 * bcOvals.saturation);
+      }
+      fflush(stdout);
+    }
 
     if (fresh && o.demoSteps > 0) {
       Eigen::MatrixXd S, A;
@@ -317,27 +546,43 @@ namespace Racer
     double startProgress = env.world.status[0].progress;
     env.Reset();
     startProgress = env.world.status[0].progress;
-    long warm = fresh ? o.criticWarmup : 0;
+    long warm = o.criticWarmup >= 0 ? o.criticWarmup : fresh ? 30000 : o.resume ? 0 : 20000;
     if (warm > 0) agent.actorUpdates = false;
     for (long t = 1; t <= o.steps + warm; t++) {
       if (t == warm + 1 && warm > 0) {
         agent.actorUpdates = true;
         printf("critic warm-up done (%ld steps)  [%.1f min]\n", warm, minutes());
+        fflush(stdout);
+      }
+      if (o.anchor > 0 && o.anchorEnd >= 0) {
+        double f = Clamp((double)(t - warm) / std::max(1L, o.steps), 0, 1);
+        agent.SetAnchorWeight(o.anchor + (o.anchorEnd - o.anchor) * f);
       }
       Eigen::RowVectorXd s = env.Observe();
-      EnvStep(env, agent, s, agent.Act(s, true), log, startProgress);
+      bool driftZone = InDriftZone(env.world.track, env.world.status[0].hint, env.cfg);
+      Eigen::RowVectorXd act;
+      if (driftZone && o.cornerNoise >= 0) {
+        act = agent.Act(s, false);
+        std::normal_distribution<double> cn(0.0, o.cornerNoise);
+        for (int i = 0; i < kActionSize; i++) act(i) = Clamp(act(i) + cn(rng), -1, 1);
+      }
+      else {
+        act = agent.Act(s, true);
+      }
+      EnvStep(env, agent, s, act, log, startProgress, driftZone ? o.cornerAnchor : 1.0);
       agent.Train();
 
       if (t > warm && (t - warm) % o.evalEvery == 0) {
-        EvalSummary ev = EvaluateAgent(agent, evalTracks, o.stage);
-        double score = ev.Score(o.stage);
+        EvalSummary ev = EvaluateAgent(agent, evalTracks, o.stage, 1, o.driftMinSpeed, o.driftMinCurvature);
+        double score = ev.Score(o.stage, envCfg.DriftScale());
         bool improved = score > best;
         if (improved) { best = score; agent.Save(prefix); }
         printf("step %7ld | %5.1f min | ep %5ld (crash %ld stuck %ld wrong %ld) | last-50 return %7.1f dist %6.0f m"
-               " | eval fin %d/%zu crash %d compl %3.0f%% laps %6.1f s drift %5.0f m wall %6.0f | score %7.1f%s\n",
+               " | eval fin %d/%zu crash %d compl %3.0f%% laps %6.1f s drift %5.0f m wall %6.0f steer %.3f dSteer %.3f yaw %.3f sat %2.0f%% | score %7.1f%s\n",
                t - warm, minutes(), log.episodes, log.crashes, log.stuck, log.wrongWay, EpisodeLog::Mean(log.returns),
                EpisodeLog::Mean(log.distances), ev.finished, ev.tracks.size(), ev.crashes, 100 * ev.completion,
-               ev.lapTimeSum, ev.driftDistance, ev.wallImpulse, score, improved ? " *" : "");
+               ev.lapTimeSum, ev.driftDistance, ev.wallImpulse, ev.straightSteer, ev.straightChange, ev.straightYaw,
+               100 * ev.saturation, score, improved ? " *" : "");
         fflush(stdout);
       }
     }
@@ -347,7 +592,100 @@ namespace Racer
     RL::Td3Agent trained(RacerTd3Config(o.hidden, o.noise));
     trained.Load(prefix);
     printf("best checkpoint, 2 laps on 10 held-out tracks:\n");
-    PrintEval(EvaluateAgent(trained, EvalTracks(10), o.stage, 2));
+    PrintEval(EvaluateAgent(trained, EvalTracks(10), o.stage, 2, o.driftMinSpeed, o.driftMinCurvature));
+    printf("ovals:\n");
+    PrintEval(EvaluateAgent(trained, OvalTracks(), o.stage, 2, o.driftMinSpeed, o.driftMinCurvature));
+    return 0;
+  }
+
+  // Imitation of the scripted bot (DAgger, Ross et al. 2011): the network drives, the bot says
+  // what it would have done in every state the network gets itself into, and the network is
+  // fitted to everything recorded so far. Unlike plain behaviour cloning it sees its own
+  // mistakes. Only the actor is trained; the critics need a warm-up before TD3.
+  inline int TrainDagger(const TrainOptions &o, int rounds)
+  {
+    if (o.seed >= 0) Neural::Core::Seed((unsigned)o.seed);
+    uint32_t envSeed = o.seed >= 0 ? 1000 + (uint32_t)o.seed : (uint32_t)std::random_device{}();
+    std::mt19937 rng(envSeed + 7);
+    std::uniform_real_distribution<double> u(0, 1);
+    std::normal_distribution<double> gauss(0, 1);
+    TrainOptions opt = o;
+    if (opt.ovalShare <= 0) opt.ovalShare = 0.2;
+    if (opt.hardStarts <= 0) opt.hardStarts = 0.2;
+    RaceEnvConfig cfg = StageConfig(2);
+    opt.Apply(cfg);
+    cfg.episodeTime = 25;      // short: many different starts
+    if (o.crashImpulse <= 0) cfg.crashImpulse = 1200;
+    RaceEnv env(cfg, envSeed);
+    RL::Td3Agent agent(RacerTd3Config(o.hidden, 0.0));
+    agent.randomWarmup = false;
+    std::string prefix = !o.model.empty() ? o.model : "models/racer_base" + (o.seed >= 0 ? "_s" + std::to_string(o.seed) : std::string());
+    if (!o.from.empty() && !agent.Load(o.from)) {
+      fprintf(stderr, "cannot load %s_actor\n", o.from.c_str());
+      return 1;
+    }
+    BotDriver expert;
+    expert.skill = o.botSkill;
+    expert.yawDamping = 0.2;   // with these it recovers from every random start (stock: ~8% of
+    expert.calmSpeed = 30;     // the moving ones end in a crash), at the same lap times
+    auto evalTracks = EvalTracks(10);
+    for (auto &t : OvalTracks()) evalTracks.push_back(t);
+    auto start = std::chrono::steady_clock::now();
+    auto minutes = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / 60; };
+    printf("racer DAgger: %d rounds of %ld decisions, obs %d, hidden %d, bot skill %.2f, ovals %.0f%%, hard starts %.0f%% -> %s_*\n",
+           rounds, o.daggerSteps, kObservationSize, o.hidden, o.botSkill, 100 * cfg.ovalShare, 100 * cfg.hardStarts, prefix.c_str());
+
+    Eigen::MatrixXd S((long)rounds * o.daggerSteps, kObservationSize), A((long)rounds * o.daggerSteps, kActionSize);
+    long n = 0;
+    double best = -1e18;
+    for (int round = 0; round < rounds; round++) {
+      // the bot drives whole episodes at first, the network soon takes over
+      double botShare = round == 0 ? 1.0 : std::pow(0.5, round);
+      long episodes = 0, crashes = 0, stuck = 0;
+      bool botDrives = true;
+      double noise = 0;
+      auto reset = [&]() {
+        env.Reset();
+        botDrives = u(rng) < botShare;
+        noise = u(rng) < 0.5 ? 0.0 : 0.15 * u(rng);   // leave the usual line now and then
+      };
+      reset();
+      for (long t = 0; t < o.daggerSteps; t++, n++) {
+        Eigen::RowVectorXd s = env.Observe();
+        Eigen::RowVectorXd label = ControlsToAction(expert.Drive(env.world, 0));
+        S.row(n) = s;
+        A.row(n) = label.cwiseMax(-0.98).cwiseMin(0.98);
+        Eigen::RowVectorXd a = botDrives ? label : agent.Act(s, false);
+        for (int i = 0; i < kActionSize; i++) a(i) = Clamp(a(i) + noise * gauss(rng), -1, 1);
+        RaceEnv::StepResult r = env.Step(a);
+        if (r.terminal || r.truncated) {
+          episodes++;
+          crashes += std::string(r.reason) == "crash";
+          stuck += std::string(r.reason) == "stuck";
+          reset();
+        }
+      }
+      // about the same number of updates every round, with a falling learning rate
+      double f = rounds > 1 ? (double)round / (rounds - 1) : 1.0;
+      double lr = 1e-3 * std::pow(0.05, f);
+      int epochs = std::max(2, (int)std::round(10.0 * o.daggerSteps / std::max(1L, n) + 2.0));
+      double loss = agent.PretrainActor(S.topRows(n), A.topRows(n), epochs, lr);
+      EvalSummary ev = EvaluateAgent(agent, evalTracks, 2);
+      double score = ev.Score(2, 0.0);
+      bool improved = score > best;
+      if (improved) { best = score; agent.Save(prefix); }
+      printf("round %2d | %5.1f min | data %7ld ep %4ld (crash %ld stuck %ld) mse %.4f | eval fin %d/%zu crash %d compl %3.0f%% laps %6.1f s"
+             " wall %6.0f steer %.3f yaw %.3f sat %2.0f%% | score %7.1f%s\n",
+             round, minutes(), n, episodes, crashes, stuck, loss, ev.finished, ev.tracks.size(), ev.crashes, 100 * ev.completion,
+             ev.lapTimeSum, ev.wallImpulse, ev.straightSteer, ev.straightYaw, 100 * ev.saturation, score, improved ? " *" : "");
+      fflush(stdout);
+    }
+    RL::Td3Agent trained(RacerTd3Config(o.hidden, 0.0));
+    trained.Load(prefix);
+    printf("best checkpoint %s_*, 2 laps on 30 held-out tracks:\n", prefix.c_str());
+    PrintEval(EvaluateAgent(trained, EvalTracks(30), 2, 2));
+    printf("ovals:\n");
+    PrintEval(EvaluateAgent(trained, OvalTracks(), 2, 2));
     return 0;
   }
 
@@ -360,8 +698,10 @@ namespace Racer
       return 1;
     }
     printf("%s, %d laps on %d tracks (standard + held-out random):\n", prefix.c_str(), laps, count);
-    EvalSummary ev = EvaluateAgent(agent, EvalTracks(count), o.stage, laps);
+    EvalSummary ev = EvaluateAgent(agent, EvalTracks(count), o.stage, laps, o.driftMinSpeed, o.driftMinCurvature);
     PrintEval(ev);
+    printf("ovals:\n");
+    PrintEval(EvaluateAgent(agent, OvalTracks(), o.stage, laps, o.driftMinSpeed, o.driftMinCurvature));
     return 0;
   }
 
@@ -370,8 +710,10 @@ namespace Racer
   {
     BotDriver bot;
     printf("scripted bot, %d laps on %d tracks, 20 Hz decisions, no assists:\n", laps, count);
-    PrintEval(EvaluateRacer([&](RaceEnv &env) { return ControlsToAction(bot.Drive(env.world, 0)); },
-                            EvalTracks(count), 2, laps));
+    auto drive = [&](RaceEnv &env) { return ControlsToAction(bot.Drive(env.world, 0)); };
+    PrintEval(EvaluateRacer(drive, EvalTracks(count), 2, laps));
+    printf("ovals:\n");
+    PrintEval(EvaluateRacer(drive, OvalTracks(), 2, laps));
   }
 }
 

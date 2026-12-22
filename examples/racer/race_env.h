@@ -73,7 +73,10 @@ namespace Racer
 
   inline SensorConfig AiSensorConfig() { return SensorConfig(); }
 
-  constexpr int kObservationSize = 15 + 16 + 6 + 2 + 4 + 2 + 3 + 2;   // 50
+  // The far points come last: a model trained on the first 50 values still loads (its missing
+  // input weights become 0, so it drives exactly as before), see Td3Agent::Load().
+  constexpr int kFarPoints = 3;
+  constexpr int kObservationSize = 15 + 16 + 6 + 2 + 4 + 2 + 3 + 2 + 2 * kFarPoints;   // 56
 
   inline Eigen::RowVectorXd BuildObservation(const World &w, int index, const SensorReading &sr,
                                              const SensorConfig &cfg, const Controls &pedals)
@@ -112,6 +115,11 @@ namespace Racer
     Vec2 acc = car.Acceleration();
     o(k++) = Clamp(acc.x / kGravity, -2, 2);
     o(k++) = Clamp(acc.y / kGravity, -2, 2);
+    for (int i = 0; i < kFarPoints; i++) {
+      Vec2 p = i < (int)sr.far.size() ? sr.far[i] : Vec2(0, 0);
+      o(k++) = Clamp(p.x / 300.0, -1.5, 1.5);
+      o(k++) = Clamp(p.y / 150.0, -2.0, 2.0);
+    }
     return o;
   }
 
@@ -123,8 +131,20 @@ namespace Racer
     int trackPool = 40;            // random training tracks: seeds trackSeed .. trackSeed + pool - 1
     uint32_t trackSeed = 1;
     double standardShare = 0.25;   // share of episodes on the standard circuit
+    double ovalShare = 0.0;        // share of episodes on ovals (the rest is split as above)
+    int ovalPool = 8;              // ovals, half of them clockwise, of random sizes:
+    double ovalStraightMin = 300, ovalStraightMax = 1200;   // m
+    double ovalRadiusMin = 60, ovalRadiusMax = 120;         // m
+    double hairpinShare = 0.0;     // share of those ovals with 15..50 m corners (heavy braking)
     double episodeTime = 60;       // s, then truncated (not a terminal state)
+    double startSpeedLimit = 50;   // m/s, fastest random start ...
+    double startHorizon = 150;     // m, ... that can brake for every corner this far ahead
     bool randomStart = true;       // anywhere on the track at a plausible speed; else the grid
+    double hardStarts = 0.0;       // share of random starts at tight corners: arriving fast, or
+                                   // stopped beside one; stopped starts then also begin with a
+                                   // pedal already down (a stopped policy can otherwise flip
+                                   // between throttle and brake for ever, each triggering the other)
+    double midDriftStarts = -1.0;  // >= 0: explicit share of random starts mid-drift in tight corners (< 0: legacy 20% of non-hard)
     int lapsToFinish = 0;          // > 0: truncate once this many laps are done (evaluation)
 
     double progressScale = 0.1;    // reward per metre along the track
@@ -133,7 +153,9 @@ namespace Racer
     double steerJerk = -1.0;       // < 0: auto (0.004 in stage 1, 0.10 in stage >= 2; quadratic)
     double pedalJerk = -1.0;       // < 0: auto (0.0 in stage 1, 0.08 in stage >= 2; quadratic)
     double straightSteer = -1.0;   // < 0: auto (0.0 in stage 1, 0.04 in stage >= 2; steer^2 on straights)
+    double straightYaw = 0.0;      // yaw rate^2 on straights (swaying body), per decision
     double straightMaxCurvature = 0.005;   // 1/m (radius > 200 m treated as straight)
+    double straightLookahead = 24.0;       // m that must be straight too, so turning in is free
     double timePenalty = -1.0;     // < 0: auto (0.0 in stage 1, 0.015 in stage >= 2; per decision)
     double slowPenalty = 0.05;     // per decision when speed < 1 m/s (discourages parking)
     double stuckPenalty = 8.0;     // terminal penalty when stuck
@@ -162,6 +184,26 @@ namespace Racer
     double StraightSteer() const { return straightSteer >= 0.0 ? straightSteer : (stage >= 2 ? 0.04 : 0.0); }
     double TimePenalty() const { return timePenalty >= 0.0 ? timePenalty : (stage >= 2 ? 0.015 : 0.0); }
   };
+
+  // Straight here and for the next straightLookahead metres.
+  inline bool OnStraight(const Track &t, int hint, const RaceEnvConfig &cfg)
+  {
+    const int step = (int)std::round(12.0 / Track::kSpacing);
+    const int end = (int)std::round(cfg.straightLookahead / Track::kSpacing);
+    for (int d = 0; d <= end; d += step)
+      if (std::fabs(t.At(hint + d).curvature) >= cfg.straightMaxCurvature) return false;
+    return true;
+  }
+
+  // In or approaching (within lookahead metres) a corner tight enough for drift reward.
+  inline bool InDriftZone(const Track &t, int hint, const RaceEnvConfig &cfg, double lookahead = 24.0)
+  {
+    const int step = (int)std::round(6.0 / Track::kSpacing);
+    const int end = (int)std::round(lookahead / Track::kSpacing);
+    for (int d = 0; d <= end; d += step)
+      if (std::fabs(t.At(hint + d).curvature) >= cfg.driftMinCurvature) return true;
+    return false;
+  }
 
   // Quality of a controlled corner drift in [0, 1] (0 on straights, grass, low speed, or wrong-way slip).
   inline double DriftQuality(const Vehicle &car, const CarStatus &st, const Track &t, const RaceEnvConfig &cfg)
@@ -198,14 +240,14 @@ namespace Racer
     double grass = -cfg.grassPenalty * grassWheels / 4.0;
     double steerJerk = -cfg.SteerJerk() * steerDelta * steerDelta;
     double pedalJerk = -cfg.PedalJerk() * pedalDelta * pedalDelta;
-    double k0 = std::fabs(track.At(st.hint).curvature);
-    double k1 = std::fabs(track.At(st.hint + (int)std::round(12.0 / Track::kSpacing)).curvature);
-    double straight = (std::max(k0, k1) < cfg.straightMaxCurvature) ? -cfg.StraightSteer() * steer * steer : 0.0;
+    bool onStraight = OnStraight(track, st.hint, cfg);
+    double straight = onStraight ? -cfg.StraightSteer() * steer * steer : 0.0;
+    double sway = onStraight ? -cfg.straightYaw * car.YawRate() * car.YawRate() : 0.0;
     double timeTerm = -cfg.TimePenalty();
     double slow = car.Speed() < 1.0 ? -cfg.slowPenalty : 0.0;
     return {{"progress", progress}, {"drift", drift}, {"wall", wallTerm}, {"grass", grass},
             {"steerJerk", steerJerk}, {"pedalJerk", pedalJerk}, {"straight", straight},
-            {"time", timeTerm}, {"slow", slow}};
+            {"sway", sway}, {"time", timeTerm}, {"slow", slow}};
   }
 
   class RaceEnv
@@ -229,6 +271,16 @@ namespace Racer
     {
       m_pool.push_back(Track::Standard());
       for (int i = 0; i < cfg.trackPool; i++) m_pool.push_back(Track::Random(cfg.trackSeed + (uint32_t)i));
+      if (cfg.ovalShare > 0) {
+        std::mt19937 rng(cfg.trackSeed);
+        std::uniform_real_distribution<double> u(0, 1);
+        for (int i = 0; i < std::max(2, cfg.ovalPool); i++) {
+          double straight = cfg.ovalStraightMin + (cfg.ovalStraightMax - cfg.ovalStraightMin) * u(rng);
+          double radius = cfg.ovalRadiusMin + (cfg.ovalRadiusMax - cfg.ovalRadiusMin) * u(rng);
+          if (i < (int)std::round(cfg.hairpinShare * cfg.ovalPool)) radius = 15 + 35 * (radius - cfg.ovalRadiusMin) / std::max(1e-9, cfg.ovalRadiusMax - cfg.ovalRadiusMin);
+          m_ovals.push_back(Track::Oval(straight, radius, i % 2 == 1));
+        }
+      }
       Reset();
     }
 
@@ -236,6 +288,10 @@ namespace Racer
     void Reset()
     {
       std::uniform_real_distribution<double> u(0, 1);
+      if (!m_ovals.empty() && u(m_rng) < cfg.ovalShare) {
+        ResetOn(m_ovals[(size_t)(u(m_rng) * m_ovals.size()) % m_ovals.size()], cfg.randomStart);
+        return;
+      }
       int k = (cfg.trackPool == 0 || u(m_rng) < cfg.standardShare) ? 0 : 1 + (int)(u(m_rng) * cfg.trackPool) % cfg.trackPool;
       ResetOn(m_pool[k], cfg.randomStart);
     }
@@ -248,10 +304,10 @@ namespace Racer
       Vehicle &car = world.cars[0];
       car.allowReverse = false;
       car.tcsAssist = car.absAssist = false;
-      if (randomStart) PlaceRandomly();
       pedals.Reset();
-      m_prevSteer = 0;
-      m_prevPedal = 0;
+      if (randomStart) PlaceRandomly();
+      m_prevSteer = pedals.out.steer;
+      m_prevPedal = pedals.out.brake > 0.01 ? -pedals.out.brake : pedals.out.throttle;
       m_time = 0;
       m_bestProgress = world.status[0].progress;
       m_lastGain = 0;
@@ -304,9 +360,10 @@ namespace Racer
     double Time() const { return m_time; }
     double LastWallImpulse() const { return m_lastWall; }
     const Track &PoolTrack(int i) const { return m_pool[i]; }
+    const std::vector<Track> &Ovals() const { return m_ovals; }
 
   private:
-    std::vector<Track> m_pool;
+    std::vector<Track> m_pool, m_ovals;
     std::mt19937 m_rng;
     double m_prevSteer = 0, m_prevPedal = 0, m_time = 0, m_bestProgress = 0, m_lastGain = 0, m_lastWall = 0;
 
@@ -314,8 +371,8 @@ namespace Racer
     double SafeSpeed(int index) const
     {
       const Track &t = world.track;
-      double mu = 0.78 * kGravity, decel = 6.0, limit = 50.0;
-      for (double ds = 0; ds < 150; ds += Track::kSpacing) {
+      double mu = 0.78 * kGravity, decel = 6.0, limit = cfg.startSpeedLimit;
+      for (double ds = 0; ds < cfg.startHorizon; ds += Track::kSpacing) {
         double k = std::fabs(t.At(index + (int)std::round(ds / Track::kSpacing)).curvature);
         double vc = k > 1e-6 ? std::sqrt(mu / k) : 1e9;
         limit = std::min(limit, std::sqrt(vc * vc + 2 * decel * ds));
@@ -323,11 +380,98 @@ namespace Racer
       return limit;
     }
 
+    // Throttle or brake (never both) and steering already applied.
+    void PreloadPedals()
+    {
+      std::uniform_real_distribution<double> u(0, 1);
+      pedals.out.steer = u(m_rng) * 2 - 1;
+      (u(m_rng) < 0.5 ? pedals.out.throttle : pedals.out.brake) = u(m_rng);
+    }
+
+    // At one of the track's tight corners (radius < 45 m, else its tightest).
+    void PlaceAtTightCorner()
+    {
+      std::uniform_real_distribution<double> u(0, 1);
+      const Track &t = world.track;
+      int n = (int)t.points.size(), corner = 0;
+      for (int i = 0; i < n; i++)
+        if (std::fabs(t.At(i).curvature) > std::fabs(t.At(corner).curvature)) corner = i;
+      for (int tries = 0; tries < 60; tries++) {
+        int cand = (int)(u(m_rng) * n) % n;
+        if (std::fabs(t.At(cand).curvature) > 1.0 / 45) { corner = cand; break; }
+      }
+      if (u(m_rng) < 0.5) {
+        // arriving at (about) the fastest speed it can still brake from
+        int index = corner - (int)((30 + 80 * u(m_rng)) / Track::kSpacing);
+        const TrackPoint &tp = t.At(index);
+        double heading = std::atan2(tp.tangent.y, tp.tangent.x) + (u(m_rng) * 2 - 1) * 0.12;
+        world.Place(0, tp.pos + tp.normal * ((u(m_rng) * 2 - 1) * 4.0), heading);
+        double speed = SafeSpeed(index) * (0.85 + 0.15 * u(m_rng));
+        world.cars[0].SetVelocity(Rotate(Vec2(1, 0), heading) * speed, speed * tp.curvature);
+        world.cars[0].SelectGear();
+      }
+      else {
+        // stopped or crawling beside it, at an angle
+        int index = corner - (int)((40 * u(m_rng) - 10) / Track::kSpacing);
+        const TrackPoint &tp = t.At(index);
+        double maxLat = std::max(3.0, t.wallOffset - 3.5);
+        double heading = std::atan2(tp.tangent.y, tp.tangent.x) + (u(m_rng) * 2 - 1) * 1.0;
+        world.Place(0, tp.pos + tp.normal * ((u(m_rng) * 2 - 1) * maxLat), heading);
+        double speed = u(m_rng) < 0.6 ? 0.0 : 3.0 * u(m_rng);
+        if (speed > 0) {
+          world.cars[0].SetVelocity(Rotate(Vec2(1, 0), heading) * speed, 0.0);
+          world.cars[0].SelectGear();
+        }
+        PreloadPedals();
+      }
+    }
+
+    // Dynamic mid-drift start: in a corner with an initial body slip so the agent learns to catch and hold slides.
+    void PlaceMidDrift()
+    {
+      std::uniform_real_distribution<double> u(0, 1);
+      const Track &t = world.track;
+      int n = (int)t.points.size(), index = 0;
+      for (int i = 0; i < n; i++)
+        if (std::fabs(t.At(i).curvature) > std::fabs(t.At(index).curvature)) index = i;
+      for (int tries = 0; tries < 60; tries++) {
+        int cand = (int)(u(m_rng) * n) % n;
+        if (std::fabs(t.At(cand).curvature) >= cfg.driftMinCurvature) { index = cand; break; }
+      }
+      const TrackPoint &tp = t.At(index);
+      double lateral = (u(m_rng) * 2 - 1) * 3.0;
+      double velDir = std::atan2(tp.tangent.y, tp.tangent.x);
+      double dir = tp.curvature >= 0 ? 1.0 : -1.0;
+      double slipMag = 0.25 + 0.30 * u(m_rng);   // 0.25..0.55 rad
+      double heading = velDir + dir * slipMag;   // nose pointed into the corner
+      double speed = std::min(SafeSpeed(index), 14.0 + 10.0 * u(m_rng));
+      world.Place(0, tp.pos + tp.normal * lateral, heading);
+      Vehicle &car = world.cars[0];
+      double yawRate = Clamp(speed * tp.curvature, -1.5, 1.5);
+      car.SetVelocity(Rotate(Vec2(1, 0), velDir) * speed, yawRate);
+      car.SelectGear();
+    }
+
     void PlaceRandomly()
     {
       std::uniform_real_distribution<double> u(0, 1);
       const Track &t = world.track;
       int n = (int)t.points.size();
+      if (cfg.midDriftStarts >= 0) {
+        double r = u(m_rng);
+        if (r < cfg.midDriftStarts) {
+          PlaceMidDrift();
+          return;
+        }
+        if (r < cfg.midDriftStarts + cfg.hardStarts) {
+          PlaceAtTightCorner();
+          return;
+        }
+      }
+      else if (cfg.hardStarts > 0 && u(m_rng) < cfg.hardStarts) {
+        PlaceAtTightCorner();
+        return;
+      }
       double mode = u(m_rng);
 
       if (mode < 0.15) {
@@ -345,28 +489,12 @@ namespace Racer
           car.SetVelocity(Rotate(Vec2(1, 0), heading) * speed, 0.0);
           car.SelectGear();
         }
+        if (cfg.hardStarts > 0) PreloadPedals();
         return;
       }
 
-      if (mode < 0.35) {
-        // Dynamic mid-drift start: in a corner with an initial body slip so the agent learns to catch and hold slides.
-        int index = (int)(u(m_rng) * n) % n;
-        for (int tries = 0; tries < 25; tries++) {
-          int cand = (int)(u(m_rng) * n) % n;
-          if (std::fabs(t.At(cand).curvature) >= cfg.driftMinCurvature) { index = cand; break; }
-        }
-        const TrackPoint &tp = t.At(index);
-        double lateral = (u(m_rng) * 2 - 1) * 3.0;
-        double velDir = std::atan2(tp.tangent.y, tp.tangent.x);
-        double dir = tp.curvature >= 0 ? 1.0 : -1.0;
-        double slipMag = 0.25 + 0.30 * u(m_rng);   // 0.25..0.55 rad
-        double heading = velDir + dir * slipMag;   // nose pointed into the corner
-        double speed = std::min(SafeSpeed(index), 14.0 + 10.0 * u(m_rng));
-        world.Place(0, tp.pos + tp.normal * lateral, heading);
-        Vehicle &car = world.cars[0];
-        double yawRate = Clamp(speed * tp.curvature, -1.5, 1.5);
-        car.SetVelocity(Rotate(Vec2(1, 0), velDir) * speed, yawRate);
-        car.SelectGear();
+      if (cfg.midDriftStarts < 0 && mode < 0.35) {
+        PlaceMidDrift();
         return;
       }
 

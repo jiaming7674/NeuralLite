@@ -23,6 +23,7 @@ namespace Racer
     double range = 120.0;         // m
     int aheadPoints = 8;          // centre-line samples ahead ...
     double aheadSpacing = 12.0;   // ... this far apart (m)
+    std::vector<double> farDistances = {144, 210, 288};   // further samples, for braking from high speed (m)
     bool seeCars = true;
   };
 
@@ -33,6 +34,7 @@ namespace Racer
     std::vector<RayHit> hit;
     std::vector<int> hitCar;      // index of the car hit, or -1
     std::vector<Vec2> ahead;      // centre-line points ahead, car frame (x forward, y left)
+    std::vector<Vec2> far;        // the same at farDistances
     std::vector<double> curvature;// track curvature at those points (1/m)
   };
 
@@ -96,6 +98,7 @@ namespace Racer
       int idx = st.hint + (int)std::round(k * cfg.aheadSpacing / Track::kSpacing);
       r.curvature.push_back(w.track.At(idx).curvature);
     }
+    for (double d : cfg.farDistances) r.far.push_back(Rotate(w.track.PointAt(st.s + d, 0) - o, -car.Yaw()));
     return r;
   }
 }

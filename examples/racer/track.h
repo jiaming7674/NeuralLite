@@ -95,6 +95,34 @@ namespace Racer
       return Standard();   // practically unreachable
     }
 
+    // Two straights joined by half circles, for high-speed and straight-line training. The
+    // start line is kOvalStart m into a straight, so the grid is not in the corner.
+    // Control points are dense: sparse ones make the spline overshoot where arc meets line.
+    static Track Oval(double straight = 1200.0, double radius = 80.0, bool clockwise = false)
+    {
+      const double kOvalStart = 40.0, kStep = 4.0;
+      std::vector<Vec2> pts;
+      double h = straight / 2;
+      int ns = std::max(4, (int)std::round(straight / kStep)), na = std::max(12, (int)std::round(kPi * radius / kStep));
+      int first = std::min(ns / 4, (int)std::round(kOvalStart / kStep));
+      for (int i = first; i < ns; i++) pts.push_back(Vec2(-h + straight * i / ns, -radius));
+      for (int i = 0; i < na; i++) {
+        double a = -kPi / 2 + kPi * i / na;
+        pts.push_back(Vec2(h + radius * std::cos(a), radius * std::sin(a)));
+      }
+      for (int i = 0; i < ns; i++) pts.push_back(Vec2(h - straight * i / ns, radius));
+      for (int i = 0; i < na; i++) {
+        double a = kPi / 2 + kPi * i / na;
+        pts.push_back(Vec2(-h + radius * std::cos(a), radius * std::sin(a)));
+      }
+      for (int i = 0; i < first; i++) pts.push_back(Vec2(-h + straight * i / ns, -radius));
+      if (clockwise)
+        for (Vec2 &p : pts) p.y = -p.y;
+      Track t;
+      t.Build(pts);
+      return t;
+    }
+
     // Separation between non-adjacent parts, wall folding and length are all sane.
     bool Valid() const
     {

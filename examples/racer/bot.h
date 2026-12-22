@@ -19,6 +19,10 @@ namespace Racer
     double lane = 0.0;       // preferred lateral offset (m, + left)
     double lateralGrip = 0.78; // share of g it plans to corner with
     double brakeDecel = 6.0;   // m/s^2 it plans to brake with
+    // Steadier hands, for teaching (off by default: the stock bot over-corrects a small
+    // heading error above ~110 km/h and can weave itself into a spin).
+    double yawDamping = 0.0;   // s, steering against yaw rate beyond what the corner needs
+    double calmSpeed = 0.0;    // m/s, > 0: heading gain falls as 1 / (1 + (v / calmSpeed)^2)
 
     Controls Drive(const World &w, int carIndex) const
     {
@@ -38,7 +42,8 @@ namespace Racer
       double course = vel.Length() > 1.0 ? std::atan2(vel.y, vel.x) : car.Yaw();
       double headingErr = std::remainder(std::atan2(tangent.y, tangent.x) - course, 2 * kPi);
       double angle = std::atan(car.spec.wheelbase * kappa) * (1.0 + v * v / 1600.0)
-                   + 0.9 * headingErr
+                   + 0.9 * headingErr / (calmSpeed > 0 ? 1.0 + v * v / (calmSpeed * calmSpeed) : 1.0)
+                   - yawDamping * (car.YawRate() - v * t.At(st.hint).curvature)
                    + std::atan(0.6 * (lane - st.lateral) / (v + 3.0));
       double slip = car.BodySlip();
 
