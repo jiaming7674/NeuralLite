@@ -2,7 +2,8 @@
 #define __RACER_GRAPHICS_H__
 
 // Picture quality settings: the options that cost frame rate, a menu for them (G) and a
-// small text file that remembers them.
+// small text file that remembers them. The gamepad's vibration is set there too; the presets
+// leave it alone.
 
 #include <raylib.h>
 #include <algorithm>
@@ -22,7 +23,9 @@ namespace Racer
     int scale = 2;        // 3D resolution: 0 = 50 %, 1 = 75 %, 2 = 100 %
     int antialias = 1;    // 4x MSAA; chosen when the window opens, only works at 100 %
     int picture = 1;      // picture-in-picture: 0 every other frame, 1 every frame
+    int vibration = 2;    // gamepad: 0 off, 1 weak, 2 full
 
+    double Vibration() const { return 0.5 * vibration; }
     float Scale() const { return 0.5f + 0.25f * scale; }
 
     static GraphicsSettings Preset(int level)   // 0 low, 1 medium, 2 high
@@ -36,7 +39,7 @@ namespace Racer
     bool operator==(const GraphicsSettings &o) const
     {
       return trees == o.trees && shadows == o.shadows && trackside == o.trackside && scale == o.scale &&
-             antialias == o.antialias && picture == o.picture;
+             antialias == o.antialias && picture == o.picture && vibration == o.vibration;
     }
   };
 
@@ -56,6 +59,7 @@ namespace Racer
       {"3D resolution", "scale", &GraphicsSettings::scale, {"50 %", "75 %", "100 %"}},
       {"Edge smoothing (next start)", "antialias", &GraphicsSettings::antialias, {"off", "on"}},
       {"Small picture", "picture", &GraphicsSettings::picture, {"half rate", "full rate"}},
+      {"Gamepad vibration", "vibration", &GraphicsSettings::vibration, {"off", "weak", "full"}},
     };
     return options;
   }
@@ -90,14 +94,16 @@ namespace Racer
   public:
     bool open = false;
 
-    // Arrow keys or the mouse (logical UI pixels); true if a setting changed.
-    bool Update(GraphicsSettings &g, Rectangle r, Vector2 mouse)
+    // Arrow keys, the mouse (logical UI pixels) or the gamepad's D-pad (moveX / moveY: -1, 0, 1
+    // in this frame, down positive); true if a setting changed.
+    bool Update(GraphicsSettings &g, Rectangle r, Vector2 mouse, int moveX = 0, int moveY = 0)
     {
       if (!open) return false;
       const int rows = (int)GraphicsOptions().size() + 1;
-      if (IsKeyPressed(KEY_DOWN)) m_row = (m_row + 1) % rows;
-      if (IsKeyPressed(KEY_UP)) m_row = (m_row + rows - 1) % rows;
+      if (IsKeyPressed(KEY_DOWN) || moveY > 0) m_row = (m_row + 1) % rows;
+      if (IsKeyPressed(KEY_UP) || moveY < 0) m_row = (m_row + rows - 1) % rows;
       int step = (IsKeyPressed(KEY_RIGHT) ? 1 : 0) - (IsKeyPressed(KEY_LEFT) ? 1 : 0);
+      if (moveX != 0) step = moveX;
       for (int i = 0; i < rows; i++) {
         if (!CheckCollisionPointRec(mouse, Row(r, i))) continue;
         if (Vector2 d = GetMouseDelta(); d.x != 0 || d.y != 0) m_row = i;
@@ -112,6 +118,7 @@ namespace Racer
       if (m_row == 0) {
         int level = Level(g);
         g = GraphicsSettings::Preset(level < 0 ? (step > 0 ? 2 : 0) : std::clamp(level + step, 0, 2));
+        g.vibration = before.vibration;
       }
       else {
         const GraphicsOption &o = GraphicsOptions()[m_row - 1];
@@ -146,7 +153,7 @@ namespace Racer
         float mid = (a.x + a.width + b.x) / 2;
         Ui::DrawT(value, mid - Ui::Measure(value, 18) / 2.0f, row.y + 7, 18, RAYWHITE);
       }
-      const char *hint = "arrow keys or mouse     G close (the race is paused)";
+      const char *hint = "arrow keys, mouse or D-pad     G / B button close (the race is paused)";
       Ui::DrawT(hint, (int)r.x + 22, (int)(r.y + r.height - 56), 15, Color{190, 196, 204, 255});
       Ui::DrawT(TextFormat("now: %d FPS, limited to 60", GetFPS()), (int)r.x + 22, (int)(r.y + r.height - 32), 15, Color{120, 220, 120, 255});
     }
@@ -162,7 +169,11 @@ namespace Racer
 
     static int Level(const GraphicsSettings &g)
     {
-      for (int i = 0; i < 3; i++) if (g == GraphicsSettings::Preset(i)) return i;
+      for (int i = 0; i < 3; i++) {
+        GraphicsSettings p = GraphicsSettings::Preset(i);
+        p.vibration = g.vibration;
+        if (g == p) return i;
+      }
       return -1;
     }
     static Rectangle Row(Rectangle r, int i) { return Rectangle{r.x + 10, r.y + 40 + 34 * i, r.width - 20, 32}; }

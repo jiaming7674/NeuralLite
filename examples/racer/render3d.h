@@ -241,6 +241,19 @@ void main() {
       return MatrixMultiply(MatrixRotateY((float)car.Yaw()), MatrixTranslate((float)p.x, 0, (float)-p.y));
     }
 
+    // Transform of the body mesh: box centre offset, raised, tilted by load transfer about the
+    // centre of gravity.
+    static Matrix BodyFrame(const Vehicle &car)
+    {
+      const CarSpec &s = car.spec;
+      Matrix b = MatrixTranslate((float)(s.BodyFront() - s.BodyRear()) / 2, kBodyLift, 0);
+      b = MatrixMultiply(b, MatrixTranslate(0, -(float)s.cgHeight, 0));
+      b = MatrixMultiply(b, MatrixRotateZ((float)-car.BodyPitch()));
+      b = MatrixMultiply(b, MatrixRotateX((float)car.BodyRoll()));
+      b = MatrixMultiply(b, MatrixTranslate(0, (float)s.cgHeight, 0));
+      return MatrixMultiply(b, Frame(car));
+    }
+
     void Draw(const Vehicle &car, bool brakeLights = true)
     {
       const CarSpec &s = car.spec;
@@ -253,14 +266,7 @@ void main() {
         wm.transform = MatrixMultiply(m, frame);
         DrawModel(wm, Vector3{0, 0, 0}, 1, WHITE);
       }
-      // body: box centre offset, raised, tilted by load transfer about the centre of gravity
-      float centre = (float)(s.BodyFront() - s.BodyRear()) / 2;
-      Matrix b = MatrixTranslate(centre, kBodyLift, 0);
-      b = MatrixMultiply(b, MatrixTranslate(0, -(float)s.cgHeight, 0));
-      b = MatrixMultiply(b, MatrixRotateZ((float)-car.BodyPitch()));
-      b = MatrixMultiply(b, MatrixRotateX((float)car.BodyRoll()));
-      b = MatrixMultiply(b, MatrixTranslate(0, (float)s.cgHeight, 0));
-      body.transform = MatrixMultiply(b, frame);
+      body.transform = BodyFrame(car);
       DrawModel(body, Vector3{0, 0, 0}, 1, WHITE);
 
       // tail lights glow with the brake pedal (unlit, drawn on top of the housings)

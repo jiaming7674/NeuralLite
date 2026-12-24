@@ -2,14 +2,19 @@
 #define __RACER_CAMERA_H__
 
 // Camera rig: god view (follows the selected car, frames every car, or free), chase
-// camera behind the selected car, and an orthographic top-down view.
+// camera behind the selected car, a camera on its hood, and an orthographic top-down view.
 //
 // Chase: looks along the direction of travel, not the nose, so a drifting car is seen
 // sideways and a spin does not whip the view around. The distance to the car is fixed.
+// Hood: fixed to the body in front of the windscreen, so it points where the nose does and
+// leans and dives with the car. The caller offers it only to a player at the wheel and does not
+// draw that car, so nothing covers the road.
 // God view: backs away at speed; right-drag orbits, wheel zooms (still following); middle-drag or W/A/S/D pans
 // and lets go of the car. Z follows the selected car again, X frames every car.
 // Top view: wheel zooms, middle-drag / WASD pans, Z follows again.
 // Home shows the whole track in the current view (god / top).
+// Gamepad right stick: god x orbits, y zooms; top y zooms; chase x looks around the car
+// (all the way back) and hood x to the sides for as long as it is held.
 //
 // SetFreeArea() names the part of the window without panels: the god and top views put
 // their centre in the middle of it and limit the look-ahead so the car stays inside.
@@ -27,11 +32,12 @@
 
 namespace Racer
 {
-  enum class CamMode { God = 0, Chase = 1, Top = 2 };
+  enum class CamMode { God = 0, Chase = 1, Top = 2, Hood = 3 };
+  constexpr int kCamModes = 4;
 
   inline const char *CamModeName(CamMode m)
   {
-    return m == CamMode::God ? "god view" : (m == CamMode::Chase ? "chase" : "top-down");
+    return m == CamMode::Hood ? "hood" : m == CamMode::God ? "god view" : (m == CamMode::Chase ? "chase" : "top-down");
   }
 
   enum class GodFocus { Car, All, Free };
@@ -52,7 +58,16 @@ namespace Racer
       cam.projection = CAMERA_PERSPECTIVE;
     }
 
-    void Cycle() { mode = (CamMode)(((int)mode + 1) % 3); }
+    // god -> chase -> hood (if allowed) -> top -> god
+    void Cycle(bool hood)
+    {
+      if (mode == CamMode::Chase) mode = hood ? CamMode::Hood : CamMode::Top;
+      else if (mode == CamMode::Hood) mode = CamMode::Top;
+      else mode = mode == CamMode::God ? CamMode::Chase : CamMode::God;
+    }
+
+    // Views from the car itself, without a view of it from above.
+    bool AtCar() const { return mode == CamMode::Chase || mode == CamMode::Hood; }
 
     // Jump to the final view on the next update instead of easing towards it. Changing the
     // mode or the selected car, and a car that teleports, are detected without this.
@@ -69,7 +84,7 @@ namespace Racer
 
     void ShowWholeTrack(const Track &t)
     {
-      if (mode == CamMode::Chase) return;
+      if (AtCar()) return;
       Vec2 lo(1e18, 1e18), hi(-1e18, -1e18);
       for (const TrackPoint &p : t.points) {
         lo = Vec2(std::min(lo.x, p.pos.x), std::min(lo.y, p.pos.y));
@@ -89,11 +104,15 @@ namespace Racer
       }
     }
 
-    // Reads the mouse/keys (if `input`) and moves the camera. `cars` are the poses being drawn.
-    void Update(const std::vector<Vehicle> &cars, int selected, float dt, bool input)
+    // Reads the mouse/keys (if `input`) and moves the camera. `cars` are the poses being drawn,
+    // `stick` the gamepad's camera stick in [-1, 1] (x right, y down).
+    void Update(const std::vector<Vehicle> &cars, int selected, float dt, bool input, Vector2 stick = Vector2{0, 0})
     {
-      if (input) HandleInput(dt);
+      if (input) HandleInput(dt, stick);
       const Vehicle &sel = cars[selected];
+      // chase: all the way round, hood: as far as the side windows
+      const double look = !input || !AtCar() ? 0 : -stick.x * (mode == CamMode::Chase ? kPi : kPi / 2);
+      if (mode != CamMode::Chase) m_chaseYaw = ViewHeading(sel);   // ready when it is chosen
       const Vec2 p = sel.Position();
       bool teleported = (p - m_lastPos).Length() > 5.0 + sel.Speed() * dt * 2;
       bool snap = m_snap || mode != m_lastMode || selected != m_lastSelected || teleported;
@@ -145,13 +164,27 @@ namespace Racer
       else if (mode == CamMode::Chase) {
         double diff = std::remainder(ViewHeading(sel) - m_chaseYaw, 2 * kPi);
         m_chaseYaw = std::remainder(m_chaseYaw + diff * ease(6), 2 * kPi);
+        m_look += (look - m_look) * ease(8);
+        const double view = m_chaseYaw + m_look;
         float fov = 52 + (float)std::min(sel.Speed(), 70.0) * 0.22f;
         m_chaseFov += (fov - m_chaseFov) * ease(4);
         cam.projection = CAMERA_PERSPECTIVE;
         cam.up = Vector3{0, 1, 0};
-        cam.position = To3(p + Rotate(Vec2(-7.0, 0), m_chaseYaw), 2.6);
-        cam.target = To3(p + Rotate(Vec2(3.0, 0), m_chaseYaw), 0.9);
+        cam.position = To3(p + Rotate(Vec2(-7.0, 0), view), 2.6);
+        cam.target = To3(p + Rotate(Vec2(3.0, 0), view), 0.9);
         cam.fovy = m_chaseFov;
+      }
+      else if (mode == CamMode::Hood) {
+        m_look += (look - m_look) * ease(8);
+        const Matrix body = CarModel::BodyFrame(sel);
+        // body coordinates (x forward, y up, z right): just ahead of the glass, above the hood
+        const Vector3 eye{0.58f, 1.18f, 0};
+        const Vector3 dir{(float)std::cos(m_look), -0.055f, (float)-std::sin(m_look)};
+        cam.projection = CAMERA_PERSPECTIVE;
+        cam.position = Vector3Transform(eye, body);
+        cam.target = Vector3Transform(Vector3Add(eye, Vector3Scale(dir, 10)), body);
+        cam.up = Vector3Subtract(Vector3Transform(Vector3Add(eye, Vector3{0, 1, 0}), body), cam.position);
+        cam.fovy = 58 + (float)std::min(sel.Speed(), 70.0) * 0.12f;
       }
       else {
         if (topFollow) {
@@ -191,6 +224,7 @@ namespace Racer
     float m_speedZoom = 1;
     float m_topFollowSize, m_topSize;       // top view: likewise
     double m_chaseYaw = 0;
+    double m_look = 0;                      // chase view: turned away by the gamepad stick
     float m_chaseFov = 52;
     bool m_snap = true;
     CamMode m_lastMode = CamMode::God;
@@ -222,10 +256,10 @@ namespace Racer
       return c.Yaw() + w * std::atan2(v.y, v.x);
     }
 
-    void HandleInput(float dt)
+    void HandleInput(float dt, Vector2 stick)
     {
       Vector2 md = GetMouseDelta();
-      float wheel = GetMouseWheelMove();
+      float wheel = GetMouseWheelMove() - stick.y * 8 * dt;   // stick up zooms in
       // pan direction on the ground, relative to the view
       Vector3 fwd = Vector3Subtract(cam.target, cam.position);
       fwd.y = 0;
@@ -245,6 +279,7 @@ namespace Racer
       bool panned = Vector3Length(pan) > 0;
 
       if (mode == CamMode::God) {
+        m_yaw += stick.x * 2.0f * dt;
         if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT) && (md.x != 0 || md.y != 0)) {
           m_yaw += md.x * 0.005f;
           m_pitch = Clamp(m_pitch + md.y * 0.004f, 0.12f, 1.5f);

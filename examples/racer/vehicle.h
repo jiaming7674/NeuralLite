@@ -77,6 +77,9 @@ namespace Racer
     double brakeBias = 0.63;      // front share (slightly rear-shifted for trail-braking initiation)
     double lsdCoupling = 100;     // Nm per rad/s of left-right wheel speed difference (drift LSD)
     double lsdMaxTorque = 850;    // Nm, most torque the diff can move across
+    // m/s: below the first speed the diff lets the wheels differ as much as the turn asks for
+    // and only acts on slip; above the second it resists any difference (drift balance).
+    double lsdFreeBelow = 6, lsdFullAbove = 12;
 
     // Drift-balanced sports car tires: stable at steady speed (mild understeer on a skidpad),
     // yet easy to kick into controllable power oversteer under throttle or trail braking.
@@ -225,6 +228,7 @@ namespace Racer
       double rearInertia = s.wheelInertia;
       if (m_clutchEngaged) rearInertia += e.inertia * ratio * ratio / 2;   // engine spins with the wheels
 
+      double resist[4];   // inertia plus the tire's pull over one step: what a torque has to turn
       for (int i = 0; i < 4; i++) {
         Wheel &w = m_wheels[i];
         bool rear = i >= RL;
@@ -239,6 +243,7 @@ namespace Racer
         TireOutput t1 = ComputeTire(tp, w.load, v.x, v.y, (w.omega + h) * s.wheelRadius, mu);
         double k = std::max(0.0, (t1.fx - t0.fx) / h);   // dFx / d omega
         double r = s.wheelRadius;
+        resist[i] = inertia + dt * r * k;
         w.omega += dt * (w.driveTorque - r * t0.fx) / inertia / (1.0 + dt * r * k / inertia);
 
         // the brake can stop the wheel but not reverse it
@@ -250,16 +255,20 @@ namespace Racer
         else w.omega -= Sign(w.omega) * dw;
       }
 
-      // limited-slip differential: viscous coupling, solved implicitly, torque capped
+      // limited-slip differential: viscous coupling, solved implicitly, torque capped.
+      // Against the wheels' inertia alone it would act ~10 times too strong at walking pace,
+      // where the tires hold the wheels, and lock the axle when pulling away on full lock.
       {
         Wheel &l = m_wheels[RL], &rr = m_wheels[RR];
-        double diff = l.omega - rr.omega;
-        double settled = diff / (1.0 + 2.0 * s.lsdCoupling * dt / rearInertia);
-        double change = (diff - settled) / 2;
-        double maxChange = s.lsdMaxTorque * dt / rearInertia;
-        change = Clamp(change, -maxChange, maxChange);
-        l.omega -= change;
-        rr.omega += change;
+        // On full lock the wheels need very different speeds. Resisting that drags the inner one
+        // into a slip, for which traction control then cuts the power: stuck at 15 km/h.
+        double turn = -m_yawRate * s.trackRear / s.wheelRadius;   // left - right when both roll freely
+        double free = 1 - Clamp((vb.Length() - s.lsdFreeBelow) / (s.lsdFullAbove - s.lsdFreeBelow), 0, 1);
+        double give = dt * (1 / resist[RL] + 1 / resist[RR]);   // speed difference lost per Nm
+        double t = s.lsdCoupling * (l.omega - rr.omega - free * turn) / (1.0 + s.lsdCoupling * give);
+        t = Clamp(t, -s.lsdMaxTorque, s.lsdMaxTorque);
+        l.omega -= t * dt / resist[RL];
+        rr.omega += t * dt / resist[RR];
       }
 
       // ---- tire forces at the updated wheel speeds -> chassis ----

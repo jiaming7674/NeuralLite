@@ -281,6 +281,8 @@ namespace Racer
                                    // stopped beside one; stopped starts then also begin with a
                                    // pedal already down (a stopped policy can otherwise flip
                                    // between throttle and brake for ever, each triggering the other)
+    double fastCorners = 0.0;      // share of episodes that start at speed 120..260 m before a tight
+                                   // corner that is reached fast (FastCorners(); rare on random tracks)
     double midDriftStarts = -1.0;  // >= 0: explicit share of random starts mid-drift in tight corners (< 0: legacy 20% of non-hard)
     int lapsToFinish = 0;          // > 0: truncate once this many laps are done (evaluation)
 
@@ -321,6 +323,50 @@ namespace Racer
     double StraightSteer() const { return straightSteer >= 0.0 ? straightSteer : (stage >= 2 ? 0.04 : 0.0); }
     double TimePenalty() const { return timePenalty >= 0.0 ? timePenalty : (stage >= 2 ? 0.015 : 0.0); }
   };
+
+  // The fastest this car can be at every point of a lap (m/s): cornering limit, then what the
+  // engine reaches, then what the brakes allow. Rough, for choosing training starts.
+  inline std::vector<double> SpeedProfile(const Track &t)
+  {
+    const int n = (int)t.points.size();
+    const double ds = Track::kSpacing, mu = 0.95 * kGravity, decel = 8.0;
+    std::vector<double> v(3 * n);   // three laps, the middle one has no start or end effects
+    for (int i = 0; i < 3 * n; i++) {
+      double k = std::fabs(t.At(i).curvature);
+      v[i] = std::min(75.0, k > 1e-6 ? std::sqrt(mu / k) : 1e9);
+    }
+    v[0] = std::min(v[0], 15.0);
+    for (int i = 1; i < 3 * n; i++) {
+      double a = std::min(4.0, 85.0 / std::max(8.0, v[i - 1]));   // measured: ~2.1 m/s^2 at 145 km/h
+      v[i] = std::min(v[i], std::sqrt(v[i - 1] * v[i - 1] + 2 * a * ds));
+    }
+    for (int i = 3 * n - 2; i >= 0; i--) v[i] = std::min(v[i], std::sqrt(v[i + 1] * v[i + 1] + 2 * decel * ds));
+    return std::vector<double>(v.begin() + n, v.begin() + 2 * n);
+  }
+
+  // Point indices of the corners tighter than `maxRadius` reached from more than `minSpeed` (m/s),
+  // twice when the road also bends the other way while braking (the hardest ones).
+  inline std::vector<int> FastCorners(const Track &t, const std::vector<double> &profile, double maxRadius = 25, double minSpeed = 125 / 3.6)
+  {
+    std::vector<int> out;
+    const int n = (int)t.points.size(), back = (int)(150 / Track::kSpacing);
+    for (int i = 0; i < n; i++) {
+      double k = t.At(i).curvature, a = std::fabs(k);
+      if (a < 1 / maxRadius || a < std::fabs(t.At(i - 1).curvature) || a <= std::fabs(t.At(i + 1).curvature)) continue;
+      double top = 0, opposite = 0;
+      int from = i;
+      for (int q = i - back; q < i; q++) {
+        double v = profile[((q % n) + n) % n];
+        if (v > top) { top = v; from = q; }
+      }
+      for (int q = from; q < i - 5; q++)
+        if (t.At(q).curvature * k < 0) opposite = std::max(opposite, std::fabs(t.At(q).curvature));
+      if (top < minSpeed) continue;
+      out.push_back(i);
+      if (opposite > 1.0 / 300) out.push_back(i);
+    }
+    return out;
+  }
 
   // Straight here and for the next straightLookahead metres.
   inline bool OnStraight(const Track &t, int hint, const RaceEnvConfig &cfg)
@@ -420,6 +466,12 @@ namespace Racer
           m_ovals.push_back(Track::Oval(straight, radius, i % 2 == 1));
         }
       }
+      if (cfg.fastCorners > 0) {
+        for (size_t i = 0; i < m_pool.size(); i++) {
+          m_profiles.push_back(SpeedProfile(m_pool[i]));
+          for (int corner : FastCorners(m_pool[i], m_profiles[i])) m_fast.push_back({(int)i, corner});
+        }
+      }
       Reset();
     }
 
@@ -427,6 +479,11 @@ namespace Racer
     void Reset()
     {
       std::uniform_real_distribution<double> u(0, 1);
+      if (!m_fast.empty() && u(m_rng) < cfg.fastCorners) {
+        const std::pair<int, int> &f = m_fast[(size_t)(u(m_rng) * m_fast.size()) % m_fast.size()];
+        ResetOn(m_pool[f.first], false, f.second, &m_profiles[f.first]);
+        return;
+      }
       if (!m_ovals.empty() && u(m_rng) < cfg.ovalShare) {
         ResetOn(m_ovals[(size_t)(u(m_rng) * m_ovals.size()) % m_ovals.size()], cfg.randomStart);
         return;
@@ -435,8 +492,9 @@ namespace Racer
       ResetOn(m_pool[k], cfg.randomStart);
     }
 
-    // A new episode on a given track: on the grid (stopped) or at a random place and speed.
-    void ResetOn(const Track &track, bool randomStart)
+    // A new episode on a given track: on the grid (stopped), at a random place and speed, or
+    // arriving at the given corner (a point index) about as fast as the profile says.
+    void ResetOn(const Track &track, bool randomStart, int corner = -1, const std::vector<double> *profile = nullptr)
     {
       world = World(track);
       world.AddCar(spec);
@@ -444,7 +502,8 @@ namespace Racer
       car.allowReverse = false;
       car.tcsAssist = car.absAssist = false;
       pedals.Reset();
-      if (randomStart) PlaceRandomly();
+      if (corner >= 0 && profile) PlaceBeforeCorner(corner, *profile);
+      else if (randomStart) PlaceRandomly();
       m_prevSteer = pedals.out.steer;
       m_prevPedal = pedals.out.brake > 0.01 ? -pedals.out.brake : pedals.out.throttle;
       m_lastAction = ControlsToAction(pedals.out, cfg.driver);
@@ -509,13 +568,32 @@ namespace Racer
       return r;
     }
 
+    // The same car at the same moment on the same track, to try out what would happen from here.
+    // Settings, track pool and random numbers stay this environment's own.
+    void CopyStateFrom(const RaceEnv &o)
+    {
+      world = o.world;
+      pedals = o.pedals;
+      m_lastAction = o.m_lastAction;
+      m_recentWall = o.m_recentWall;
+      m_prevSteer = o.m_prevSteer;
+      m_prevPedal = o.m_prevPedal;
+      m_time = o.m_time;
+      m_bestProgress = o.m_bestProgress;
+      m_lastGain = o.m_lastGain;
+      m_lastWall = o.m_lastWall;
+    }
+
     double Time() const { return m_time; }
     double LastWallImpulse() const { return m_lastWall; }
     const Track &PoolTrack(int i) const { return m_pool[i]; }
     const std::vector<Track> &Ovals() const { return m_ovals; }
+    int FastCornerCount() const { return (int)m_fast.size(); }
 
   private:
     std::vector<Track> m_pool, m_ovals;
+    std::vector<std::vector<double>> m_profiles;   // per pool track, with cfg.fastCorners
+    std::vector<std::pair<int, int>> m_fast;       // pool track, corner
     std::mt19937 m_rng;
     Neural::RowVec m_lastAction = Neural::RowVec::Zero(kActionSize);
     std::deque<double> m_recentWall;   // N s per decision, over the last kRewardDt
@@ -532,6 +610,22 @@ namespace Racer
         limit = std::min(limit, std::sqrt(vc * vc + 2 * decel * ds));
       }
       return limit;
+    }
+
+    // 120..260 m before a corner, at 85..100% of the speed the car could have there.
+    void PlaceBeforeCorner(int corner, const std::vector<double> &profile)
+    {
+      std::uniform_real_distribution<double> u(0, 1);
+      const Track &t = world.track;
+      const int n = (int)t.points.size();
+      int index = corner - (int)((120 + 140 * u(m_rng)) / Track::kSpacing);
+      index = ((index % n) + n) % n;
+      const TrackPoint &tp = t.At(index);
+      double heading = std::atan2(tp.tangent.y, tp.tangent.x) + (u(m_rng) * 2 - 1) * 0.04;
+      world.Place(0, tp.pos + tp.normal * ((u(m_rng) * 2 - 1) * 3.0), heading);
+      double speed = profile[index] * (0.85 + 0.15 * u(m_rng));
+      world.cars[0].SetVelocity(Rotate(Vec2(1, 0), heading) * speed, speed * tp.curvature);
+      world.cars[0].SelectGear();
     }
 
     // Throttle or brake (never both) and steering already applied.

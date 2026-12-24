@@ -304,10 +304,21 @@ namespace Racer
     }
   }
 
+  // Lamp for a driver aid: lit green while it is switched on, dark while it is off.
+  inline void DrawAidLamp(float x, float y, const char *name, bool on)
+  {
+    Rectangle box{x, y, 92, 22};
+    DrawRectangleRounded(box, 0.5f, 6, on ? Color{30, 120, 60, 255} : Color{44, 48, 56, 255});
+    DrawCircleV(Vector2{x + 13, y + 11}, 5, on ? Color{120, 255, 150, 255} : Color{90, 95, 104, 255});
+    Ui::DrawT(TextFormat("%s %s", name, on ? "ON" : "OFF"), x + 25, y + 3, 14, on ? RAYWHITE : Color{150, 156, 164, 255}, true);
+  }
+
   inline void DrawDriverPanel(Rectangle r, const Vehicle &car, const Telemetry &tel, bool ai)
   {
     using namespace Ui;
     Box(r, ai ? "DRIVER  (AI)" : "DRIVER");
+    DrawAidLamp(r.x + 236, r.y + 8, "TCS", car.tcsAssist);
+    DrawAidLamp(r.x + 336, r.y + 8, "ABS", car.absAssist);
     // tachometer
     Vector2 c{r.x + 92, r.y + 112};
     const double maxRpm = 8000;

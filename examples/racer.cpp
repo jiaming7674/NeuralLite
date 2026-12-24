@@ -13,6 +13,8 @@
 #include <vector>
 #include "racer/vehicle.h"
 #include "racer/input.h"
+#include "racer/gamepad.h"
+#include "racer/rumble.h"
 #include "racer/track.h"
 #include "racer/collision.h"
 #include "racer/world.h"
@@ -46,6 +48,9 @@ using namespace Racer;
 //       --critic-warmup N    critic-only decisions first
 //       --oval-share X       share of episodes on ovals
 //       --hard-starts X      share of starts at tight corners (fast, or stopped with a pedal down)
+//       --track-pool N       train on random tracks 1..N (default 40, at most 1000)
+//       --fast-corners X     share of episodes that arrive fast at a tight corner
+//       --eval-seed S        evaluate on random tracks S.. (also --eval; default 1001)
 //       --drift-scale X  --straight-steer X  --straight-yaw X  --time-penalty X
 //       --crash-impulse X  --crash-penalty X      reward overrides
 //       --hairpin-share X    share of the ovals that have 15..50 m corners
@@ -56,6 +61,10 @@ using namespace Racer;
 //   run --dagger N       imitate the scripted bot for N rounds (DAgger) from a fresh network ->
 //                        models/racer_base[_sN]; --dagger-steps N per round, --bot-skill X
 //       --teacher P          imitate model P instead of the bot (it keeps its own sensors)
+//       --corner-teacher P   and model P before tight corners (--corner-look M metres, default 110;
+//                            0: everywhere) and while sliding, e.g. one that drifts
+//       --safety S           drive each choice S seconds ahead in a copy of the world first and
+//                            teach one that survives (--safety-noise X, --safety-lateral M)
 //   how the driver is wired (saved as <model>_spec; also for --train, --eval and the GUI):
 //       --sensors map|onboard   with track points ahead, or only what the car can measure
 //       --rate 20|40            decisions per second
@@ -63,7 +72,7 @@ using namespace Racer;
 //       --train-every N      decisions per network update
 //   run --eval N         drive the saved model N tracks (standard + held-out), --laps L
 //   run --eval-bot N     the scripted bot through the same environment, for comparison
-// Keys are listed on screen (H hides the help).
+// Keys and gamepad buttons are listed on screen (H shows them).
 
 // ===================================================================== checks
 
@@ -280,6 +289,30 @@ int RunChecks()
     check(rest.Speed() < 1e-9, "parked on grass stays put (m/s)", rest.Speed());
   }
 
+  // 9b. Pulling away on full lock: the differential must not lock the rear axle, and the
+  //     physics step must be fine enough for it (same result with steps 16 times shorter).
+  {
+    printf("[pulling away on full lock]\n");
+    auto start = [](double throttle, int split, int seconds) {
+      Vehicle car;
+      car.tcsAssist = true;
+      Controls c;
+      c.steer = 1;
+      c.throttle = throttle;
+      for (int i = 0; i < 240 * seconds * split; i++) car.Step(kPhysicsDt / split, c);
+      return car.Speed() * 3.6;
+    };
+    for (double throttle : {0.3, 0.6, 1.0}) {
+      char what[96];
+      double v = start(throttle, 1, 3), fine = start(throttle, 16, 3);
+      snprintf(what, sizeof what, "%.0f%% throttle: speed after 3 s (km/h)", throttle * 100);
+      check(v > 10, what, v);
+      check(std::fabs(v - fine) < 0.5, "  and with steps 16 times shorter", fine);
+    }
+    check(start(0.6, 1, 5) > 25, "60% throttle: still gaining after 5 s (km/h)", start(0.6, 1, 5));
+    check(start(1.0, 1, 5) > 25, "100% throttle: still gaining after 5 s (km/h)", start(1.0, 1, 5));
+  }
+
   // 10. Keyboard ramps: full value in the expected time, slower steering at speed.
   {
     printf("[keyboard input]\n");
@@ -301,6 +334,94 @@ int RunChecks()
     k = KeyboardState();
     for (int i = 0; i < 60; i++) kb.Update(k, 1.0 / 60, 0);
     check(kb.Current().steer == 0 && kb.Current().throttle == 0, "released keys return to zero", 0);
+  }
+
+  // 10b. Gamepad: fine at speed, full lock when parking, room to catch a slide.
+  {
+    printf("[gamepad input]\n");
+    auto moving = [](double speed, double slip) {   // slip: direction of travel seen from the car (rad)
+      Vehicle car;
+      car.SetVelocity(Rotate(Vec2(speed, 0), slip), 0);
+      car.SelectGear();
+      return car;
+    };
+    const Vehicle still, slow = moving(8, 0), fast = moving(55, 0);
+    check(GamepadControls(0.12, -1, -1, fast).steer == 0, "stick inside the dead zone", 0);
+    check(GamepadControls(-1, -1, -1, still).steer == 1 && GamepadControls(1, -1, -1, still).steer == -1,
+          "full stick at rest: full lock, left positive", GamepadControls(-1, -1, -1, still).steer);
+    Controls pedals = GamepadControls(0, 1, 0, still);
+    check(pedals.throttle == 1 && std::fabs(pedals.brake - 0.5) < 0.02, "right trigger throttle, left trigger half brake", pedals.brake);
+    double half = GamepadSteer(-0.5, fast), full = GamepadSteer(-1, fast);
+    check(half > 0.01 && half < 0.06, "half stick at 200 km/h (share of the lock)", half);
+    check(full > 0.15 && full < 0.3, "full stick at 200 km/h (share of the lock)", full);
+    check(GamepadSteer(-1, slow) > 0.65, "full stick at 29 km/h", GamepadSteer(-1, slow));
+    bool rising = true;
+    for (int i = 1; i <= 100; i++) rising = rising && GamepadSteer(-i / 100.0, fast) >= GamepadSteer(-(i - 1) / 100.0, fast);
+    check(rising, "more stick never steers less", 0);
+    // the car travels 0.5 rad to the left of its nose, so left counter-steers
+    SteerRange r = GamepadSteerRange(moving(25, 0.5)), straight = GamepadSteerRange(moving(25, 0));
+    check(r.left > 0.5 + 0.1, "30 deg slide at 90 km/h: counter-steering range (rad)", r.left);
+    check(std::fabs(r.right - straight.right) < 1e-9, "and the other side as when going straight (rad)", r.right);
+    // full stick at speed, held: the car turns but does not spin
+    Vehicle car = moving(45, 0);
+    double most = 0;
+    for (int i = 0; i < 240 * 2; i++) {
+      car.Step(kPhysicsDt, GamepadControls(-1, -0.4, -1, car));
+      most = std::max(most, std::fabs(car.BodySlip()));
+    }
+    check(car.Yaw() > 0.3 && most < 0.35, "full stick for 2 s from 160 km/h, largest body slip (rad)", most);
+    DeviceSelector dev;
+    bool ok = !dev.Pad();
+    dev.Update(true, false);
+    ok = ok && !dev.Pad();
+    dev.Update(true, true);     // pad picked up while a key is held
+    ok = ok && dev.Pad();
+    dev.Update(true, true);     // both held: no flicker
+    ok = ok && dev.Pad();
+    dev.Update(false, false);   // hands off: stays
+    ok = ok && dev.Pad();
+    dev.Update(true, false);
+    check(ok && !dev.Pad(), "the device used last drives", 0);
+  }
+
+  // 10c. Gamepad vibration: quiet on clean asphalt, stronger for harder hits, and it stops.
+  {
+    printf("[gamepad vibration]\n");
+    const double dt = 1.0 / 60;
+    auto feel = [&](const Vehicle &car, Surface on, double impulse, bool driving) {   // strongest in half a second
+      Rumble r;
+      CarStatus st;
+      for (Surface &s : st.wheelSurface) s = on;
+      RumbleOutput most;
+      for (int i = 0; i < 30; i++) {
+        RumbleOutput o = r.Update(car, st, i == 0 ? impulse : 0, driving, dt);
+        most.low = std::max(most.low, o.low);
+        most.high = std::max(most.high, o.high);
+      }
+      return most;
+    };
+    Vehicle rest, cruise, spin;
+    cruise.SetVelocity(Vec2(30, 0), 0);
+    cruise.SelectGear();
+    for (int i = 0; i < 240; i++) cruise.Step(kPhysicsDt, Cruise(cruise, 30, 0));
+    Controls floor;
+    floor.throttle = 1;
+    for (int i = 0; i < 120; i++) spin.Step(kPhysicsDt, floor);   // no traction control
+    RumbleOutput clean = feel(cruise, Surface::Asphalt, 0, true);
+    check(clean.low == 0 && clean.high == 0, "clean asphalt at 108 km/h: nothing", clean.high);
+    check(feel(rest, Surface::Grass, 0, true).low == 0, "parked on grass: nothing", 0);
+    check(feel(cruise, Surface::Grass, 0, true).low > 0.2, "grass at 108 km/h: low motor", feel(cruise, Surface::Grass, 0, true).low);
+    check(feel(cruise, Surface::Curb, 0, true).low > 0.2, "curbs at 108 km/h: low motor", feel(cruise, Surface::Curb, 0, true).low);
+    check(feel(spin, Surface::Asphalt, 0, true).high > 0.15, "wheelspin: high motor", feel(spin, Surface::Asphalt, 0, true).high);
+    double light = feel(cruise, Surface::Asphalt, 600, true).low, hard = feel(cruise, Surface::Asphalt, 5000, true).low;
+    check(light > 0.15 && hard > 2 * light && hard <= 1, "a hard hit is stronger than a light one", hard);
+    check(feel(cruise, Surface::Grass, 5000, false).low == 0, "nothing while the pad is not driving", 0);
+    Rumble r;
+    CarStatus st;
+    r.Update(cruise, st, 9000, true, dt);
+    RumbleOutput last;
+    for (int i = 0; i < 24; i++) last = r.Update(cruise, st, 0, false, dt);
+    check(last.low == 0 && last.high == 0, "a jolt is over 0.4 s later, even when paused", last.low);
   }
 
   // 11. Tracks: the reference circuit and random ones are valid and reproducible.
@@ -567,6 +688,60 @@ int RunChecks()
     check(st.lap >= 1, what, st.wallImpulseTotal);
     check(ret > 0.1 * drive.world.track.length * 0.9, "return of one lap (about 0.1 / m)", ret);
     printf("       environment speed: %.0f decisions/s (%.0f x real time)\n", steps / secs, steps * drive.cfg.driver.Dt() / secs);
+
+    // starts before tight corners: moving fast, on the road, and the corner lies ahead
+    {
+      RaceEnvConfig fcfg;
+      fcfg.stage = 2;
+      fcfg.trackPool = 12;
+      fcfg.standardShare = 0;
+      fcfg.fastCorners = 1.0;
+      RaceEnv fenv(fcfg, 31);
+      BotDriver fbot;
+      fbot.yawDamping = 0.2;
+      fbot.calmSpeed = 30;
+      bool ok = fenv.FastCornerCount() > 0;
+      double slowest = 1e9, fastest = 0;
+      int lost = 0;
+      for (int e = 0; e < 60; e++) {
+        fenv.Reset();
+        const CarStatus &fst = fenv.world.status[0];
+        double tight = 0, v0 = fenv.world.cars[0].Speed();
+        for (int d = 58; d <= 132; d++) tight = std::max(tight, std::fabs(fenv.world.track.At(fst.hint + d).curvature));
+        ok = ok && tight >= 1.0 / 25 && std::fabs(fst.lateral) < 4;
+        slowest = std::min(slowest, v0);
+        fastest = std::max(fastest, v0);
+        for (int k = 0; k < 200; k++) {
+          RaceEnv::StepResult fr = fenv.Step(ControlsToAction(fbot.Drive(fenv.world, 0), fcfg.driver));
+          if (fr.terminal || fr.truncated) { lost += fr.terminal; break; }
+        }
+      }
+      check(ok && slowest > 5 && fastest > 110 / 3.6, "fast starts lead to a tight corner (fastest, km/h)", fastest * 3.6);
+      check(lost <= 9, "the bot gets round from nearly all of them (lost of 60)", lost);
+    }
+
+    // a copied moment continues exactly like the original
+    {
+      RaceEnvConfig ccfg;
+      ccfg.trackPool = 3;
+      RaceEnv original(ccfg, 37);
+      ccfg.trackPool = 0;
+      RaceEnv copy(ccfg, 38);
+      BotDriver cbot;
+      double off = 0;
+      for (int e = 0; e < 5; e++) {
+        original.Reset();
+        for (int k = 0; k < 20; k++) original.Step(ControlsToAction(cbot.Drive(original.world, 0), ccfg.driver));
+        copy.CopyStateFrom(original);
+        for (int k = 0; k < 40; k++) {
+          Neural::RowVec ca = ControlsToAction(cbot.Drive(original.world, 0), ccfg.driver);
+          RaceEnv::StepResult r1 = original.Step(ca), r2 = copy.Step(ca);
+          off = std::max({off, std::fabs(r1.reward - r2.reward), (original.world.cars[0].Position() - copy.world.cars[0].Position()).Length(),
+                          (double)(original.Observe() - copy.Observe()).cwiseAbs().maxCoeff()});
+        }
+      }
+      check(off == 0, "a copied environment continues like the original", off);
+    }
 
     // recovery and mid-drift random starts stay inside the walls and cover both modes
     {
@@ -842,7 +1017,7 @@ namespace
     std::string model;     // --model PREFIX: override automatic model lookup
     int hidden = 256;      // --hidden N: network width matching the checkpoint
     std::string shot;      // --shot FILE: save a screenshot after a few seconds and quit
-    int shotCam = -1;      // --cam N: start in camera mode N (0 god, 1 chase, 2 top)
+    int shotCam = -1;      // --cam N: start in camera mode N (0 god, 1 chase, 2 top, 3 hood)
     double shotTime = 6.0;
     int graphics = -1;     // --graphics low|medium|high: this preset instead of the saved settings
     bool menu = false;     // --menu: start with the graphics menu open
@@ -914,6 +1089,7 @@ namespace
 int RunGui(const GuiOptions &opt)
 {
   GraphicsSettings gfx = opt.graphics < 0 ? LoadGraphics() : GraphicsSettings::Preset(opt.graphics);
+  if (opt.graphics >= 0) gfx.vibration = LoadGraphics().vibration;
   SetConfigFlags((gfx.antialias ? FLAG_MSAA_4X_HINT : 0) | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE);
   InitWindow(1440, 900, "Racer");
   SetTargetFPS(60);
@@ -1059,17 +1235,24 @@ int RunGui(const GuiOptions &opt)
   float uiManual = 1.0f;
 
   KeyboardDriver keyboard;
+  Gamepad pad;
+  DeviceSelector device;   // keyboard or gamepad, whichever was used last
+  Rumble rumble;
+  XInputMotors motors;
+  std::string notice;      // short message at the top of the window
+  double noticeUntil = 0;
+  auto say = [&](const std::string &text, double seconds) { notice = text; noticeUntil = GetTime() + seconds; };
   CameraRig rig, pipRig(50);   // the small picture needs a closer top view
   rig.mode = player >= 0 ? CamMode::Chase : CamMode::God;
-  if (opt.shotCam >= 0) rig.mode = (CamMode)opt.shotCam;
+  if (opt.shotCam >= 0) rig.mode = (CamMode)std::min(opt.shotCam, kCamModes - 1);
   int selected = player >= 0 ? player : 0;
   std::vector<double> stuck(world.cars.size(), 0.0);
   std::vector<Controls> controls(world.cars.size());
   ViewToggles show;
   // Open panels per camera mode: in the god and top views the road runs in every direction,
-  // so the two large analysis panels start closed there.
-  PanelToggles panelSets[3];
-  for (CamMode m : {CamMode::God, CamMode::Top}) panelSets[(int)m].tires = panelSets[(int)m].sensors = false;
+  // and the hood view is for driving, so the two large analysis panels start closed there.
+  PanelToggles panelSets[kCamModes];
+  for (CamMode m : {CamMode::God, CamMode::Top, CamMode::Hood}) panelSets[(int)m].tires = panelSets[(int)m].sensors = false;
   bool paused = false, help = false;
   GraphicsMenu menu;
   menu.open = opt.menu;
@@ -1091,8 +1274,9 @@ int RunGui(const GuiOptions &opt)
     rlEnableColorBlend();
   };
 
-  // Everything in the 3D world, for the main view and the picture-in-picture.
-  auto drawWorld = [&](const Camera3D &cam, bool ortho, bool overlays, const SensorReading *rays) {
+  // Everything in the 3D world, for the main view and the picture-in-picture, except the car
+  // `hidden` (-1: none): the one the hood camera sits on.
+  auto drawWorld = [&](const Camera3D &cam, bool ortho, bool overlays, const SensorReading *rays, int hidden) {
     // road, verge and grass lie centimetres apart: from high up a further near plane keeps
     // enough depth precision to tell them apart
     rlSetClipPlanes(std::clamp(cam.position.y * 0.1, 0.3, 20.0), 6000.0);
@@ -1107,8 +1291,8 @@ int RunGui(const GuiOptions &opt)
     fx.DrawGround();
     if (overlays && show.trails) trails.Draw();
     if (gfx.shadows > 0)
-      for (size_t i = 0; i < world.cars.size(); i++) DrawCarShadow(shown[i]);
-    for (size_t i = 0; i < world.cars.size(); i++) models[i].Draw(shown[i]);
+      for (int i = 0; i < (int)world.cars.size(); i++) if (i != hidden) DrawCarShadow(shown[i]);
+    for (int i = 0; i < (int)world.cars.size(); i++) if (i != hidden) models[i].Draw(shown[i]);
     fx.DrawParticles(cam);
     if (rays) DrawRays3D(shown[selected], *rays);
     if (overlays) {
@@ -1123,12 +1307,23 @@ int RunGui(const GuiOptions &opt)
 
   while (!WindowShouldClose()) {
     float frame = std::min(GetFrameTime(), 0.05f);
-    // ---- keys ----
-    if (IsKeyPressed(KEY_C)) rig.Cycle();
+    // ---- keys and gamepad buttons ----
+    const bool padBefore = pad.Connected();
+    if (pad.Update() && device.Pad() && !aiActive && player >= 0) {
+      paused = true;
+      say("Gamepad disconnected: P or its Menu button to go on", 1e9);
+    }
+    else if (pad.Connected() && !padBefore && !paused) say("Gamepad connected (H: buttons)", 4);
+    const bool padMenu = menu.open;   // the menu takes A, B and the D-pad while it is open
+    if (IsKeyPressed(KEY_C) || pad.Pressed(GAMEPAD_BUTTON_RIGHT_FACE_UP)) rig.Cycle(player >= 0 && selected == player && !aiActive);
     if (IsKeyPressed(KEY_TAB)) selected = (selected + 1) % (int)world.cars.size();
     if (IsKeyPressed(KEY_HOME)) rig.ShowWholeTrack(world.track);
-    if (IsKeyPressed(KEY_P)) paused = !paused;
-    if (IsKeyPressed(KEY_G)) menu.open = !menu.open;
+    if (IsKeyPressed(KEY_P) || pad.Pressed(GAMEPAD_BUTTON_MIDDLE_RIGHT)) {
+      paused = !paused;
+      if (!paused) noticeUntil = 0;
+    }
+    if (IsKeyPressed(KEY_G) || pad.Pressed(GAMEPAD_BUTTON_MIDDLE_LEFT) ||
+        (padMenu && pad.Pressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))) menu.open = !menu.open;
     frameCount++;
     if (IsKeyPressed(KEY_H) || IsKeyPressed(KEY_F1)) help = !help;
     bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
@@ -1136,15 +1331,17 @@ int RunGui(const GuiOptions &opt)
     if (ctrl && IsKeyPressed(KEY_MINUS)) { uiManual = std::max(0.5f, Ui::UiScale() / 1.1f); uiAuto = false; }
     if (ctrl && IsKeyPressed(KEY_ZERO)) uiAuto = true;
     if (!ctrl && IsKeyPressed(KEY_ZERO)) show.hud = !show.hud;
+    // the hood view is the player's own: the AI driver or another car is watched from behind
+    if (rig.mode == CamMode::Hood && (player < 0 || selected != player || aiActive)) rig.mode = CamMode::Chase;
     PanelToggles &panels = panelSets[(int)rig.mode];
     if (IsKeyPressed(KEY_ONE)) panels.race = !panels.race;
     if (IsKeyPressed(KEY_TWO)) panels.driver = !panels.driver;
     if (IsKeyPressed(KEY_THREE)) panels.tires = !panels.tires;
     if (IsKeyPressed(KEY_FOUR)) panels.sensors = !panels.sensors;
-    if (IsKeyPressed(KEY_FIVE)) panels.pip = !panels.pip;
+    if (IsKeyPressed(KEY_FIVE) || pad.Pressed(GAMEPAD_BUTTON_RIGHT_FACE_LEFT)) panels.pip = !panels.pip;
     if (IsKeyPressed(KEY_SIX)) show.trails = !show.trails;
     if (IsKeyPressed(KEY_SEVEN)) show.rays = !show.rays;
-    if (IsKeyPressed(KEY_R)) {
+    if (IsKeyPressed(KEY_R) || (!padMenu && pad.Pressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))) {
       world.Respawn(player >= 0 ? player : selected);
       keyboard.Reset();
       rig.Snap();
@@ -1159,11 +1356,17 @@ int RunGui(const GuiOptions &opt)
     }
     if (player >= 0) {
       // A pans the god and top views, so only I works there
-      bool aiKey = IsKeyPressed(KEY_I) || (rig.mode == CamMode::Chase && IsKeyPressed(KEY_A));
+      bool aiKey = IsKeyPressed(KEY_I) || (rig.AtCar() && IsKeyPressed(KEY_A)) ||
+                   (!padMenu && pad.Pressed(GAMEPAD_BUTTON_RIGHT_FACE_DOWN));
       if (aiAgent && aiKey) setAiActive(!aiActive);
       Vehicle &pc = world.cars[player];
-      if (IsKeyPressed(KEY_T)) pc.tcsAssist = !pc.tcsAssist;
-      if (IsKeyPressed(KEY_B)) pc.absAssist = !pc.absAssist;
+      // the shoulder buttons are easily touched, so they leave the AI driver's car alone
+      const bool tcs = IsKeyPressed(KEY_T) || (!aiActive && pad.Pressed(GAMEPAD_BUTTON_RIGHT_TRIGGER_1));
+      const bool abs = IsKeyPressed(KEY_B) || (!aiActive && pad.Pressed(GAMEPAD_BUTTON_LEFT_TRIGGER_1));
+      if (tcs) pc.tcsAssist = !pc.tcsAssist;
+      if (abs) pc.absAssist = !pc.absAssist;
+      if (tcs) say(pc.tcsAssist ? "Traction control on" : "Traction control off", 1.5);
+      if (abs) say(pc.absAssist ? "ABS on" : "ABS off", 1.5);
       if (IsKeyPressed(KEY_LEFT_BRACKET)) pc.spec.cgToFront = std::min(pc.spec.cgToFront + 0.05, pc.spec.wheelbase - 0.6);
       if (IsKeyPressed(KEY_RIGHT_BRACKET)) pc.spec.cgToFront = std::max(pc.spec.cgToFront - 0.05, 0.6);
       if (!ctrl && IsKeyPressed(KEY_MINUS)) pc.spec.cgHeight = std::max(pc.spec.cgHeight - 0.05, 0.25);
@@ -1193,17 +1396,15 @@ int RunGui(const GuiOptions &opt)
       k.throttle = IsKeyDown(KEY_UP);
       k.brake = IsKeyDown(KEY_DOWN);
       k.fine = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-      Controls c = keyboard.Update(k, frame, world.cars[player].Speed());
-      if (IsGamepadAvailable(0)) {   // reserved: an analogue pad overrides the keyboard when used
-        Controls g = GamepadControls(GetGamepadAxisMovement(0, GAMEPAD_AXIS_LEFT_X),
-                                     GetGamepadAxisMovement(0, GAMEPAD_AXIS_RIGHT_TRIGGER),
-                                     GetGamepadAxisMovement(0, GAMEPAD_AXIS_LEFT_TRIGGER));
-        if (g.steer != 0 || g.throttle > 0 || g.brake > 0) c = g;
-      }
+      if (device.Update(k.left || k.right || k.throttle || k.brake, pad.Driving())) keyboard.Reset();
+      const Vehicle &pc = world.cars[player];
+      Controls c = device.Pad() ? GamepadControls(pad.stickX, pad.rightTrigger, pad.leftTrigger, pc)
+                                : keyboard.Update(k, frame, pc.Speed());
       controls[player] = c;
     }
 
     // ---- simulate ----
+    double jolt = 0;   // collisions of the player's car in this frame (N s)
     if (!paused && !(menu.open && opt.shot.empty())) {   // the arrow keys are the menu's while it is open
       accum += frame;
       while (accum >= kPhysicsDt) {
@@ -1234,7 +1435,9 @@ int RunGui(const GuiOptions &opt)
         stuck[i] = slow || world.status[i].wrongWayTime > 0 ? stuck[i] + frame : 0;
         if (stuck[i] > 3.0) { world.Respawn((int)i); stuck[i] = 0; }
       }
-      fx.Update(world, frame);
+      for (const ImpactEvent &e : world.events)
+        if (player >= 0 && (e.car == player || e.other == player)) jolt += e.impulse;
+      fx.Update(world, frame);   // clears the events
       trails.Update(world);
       telemetry.Record(world, selected);
     }
@@ -1252,11 +1455,22 @@ int RunGui(const GuiOptions &opt)
     const PanelLayout layout = LayoutPanels(panels, show.hud, (float)sw, (float)sh, (int)world.cars.size(),
                                             SensorPanelHeight(panelAi));
     rig.SetFreeArea(layout.free, (float)sw, (float)sh);
-    rig.Update(shown, selected, frame, !menu.open);
+    rig.Update(shown, selected, frame, !menu.open, pad.camera);
     const Rectangle menuBox = GraphicsMenu::Place((float)sw, (float)sh);
     Vector2 mouse = GetMousePosition();
-    if (menu.Update(gfx, menuBox, Vector2{mouse.x / ui, mouse.y / ui}) && !SaveGraphics(gfx))
+    const int padX = pad.Pressed(GAMEPAD_BUTTON_LEFT_FACE_RIGHT) - pad.Pressed(GAMEPAD_BUTTON_LEFT_FACE_LEFT);
+    const int padY = pad.Pressed(GAMEPAD_BUTTON_LEFT_FACE_DOWN) - pad.Pressed(GAMEPAD_BUTTON_LEFT_FACE_UP);
+    const int vibrationBefore = gfx.vibration;
+    if (menu.Update(gfx, menuBox, Vector2{mouse.x / ui, mouse.y / ui}, padX, padY) && !SaveGraphics(gfx))
       TraceLog(LOG_WARNING, "could not save %s", GraphicsFile());
+    if (gfx.vibration != vibrationBefore) rumble.Hit(0.8);   // feel the new setting
+    if (player >= 0) {
+      const bool driving = device.Pad() && !aiActive && !paused && !menu.open && IsWindowFocused() && opt.shot.empty();
+      RumbleOutput out = rumble.Update(world.cars[player], world.status[player], jolt, driving, frame);
+      out.low *= gfx.Vibration();
+      out.high *= gfx.Vibration();
+      motors.Set(pad.Connected() ? out : RumbleOutput(), GetTime());
+    }
     int pipW = (int)std::lround(400 * ui), pipH = (int)std::lround(225 * ui);
     bool drawPip = gfx.picture == 1 || frameCount % 2 == 0;
     if (pipTex.texture.width != pipW || pipTex.texture.height != pipH) {
@@ -1268,7 +1482,7 @@ int RunGui(const GuiOptions &opt)
     // picture-in-picture: chase view of the selected car, or a close top view in chase mode
     bool pip = show.hud && panels.pip;
     if (pip) {
-      CamMode pipMode = rig.mode == CamMode::Chase ? CamMode::Top : CamMode::Chase;
+      CamMode pipMode = rig.AtCar() ? CamMode::Top : CamMode::Chase;
       drawPip = drawPip || pipMode != pipRig.mode;
       pipRig.mode = pipMode;
       pipRig.Update(shown, selected, frame, false);
@@ -1276,7 +1490,7 @@ int RunGui(const GuiOptions &opt)
     if (pip && drawPip) {
       BeginTextureMode(pipTex);
       ClearBackground(scene.horizon);
-      drawWorld(pipRig.cam, pipRig.mode == CamMode::Top, pipRig.mode == CamMode::Top, nullptr);
+      drawWorld(pipRig.cam, pipRig.mode == CamMode::Top, pipRig.mode == CamMode::Top, nullptr, -1);
       EndTextureMode();
     }
 
@@ -1287,7 +1501,8 @@ int RunGui(const GuiOptions &opt)
 
     auto drawMain = [&] {
       ClearBackground(scene.horizon);
-      drawWorld(rig.cam, rig.mode == CamMode::Top, rig.mode != CamMode::Chase, show.rays ? &sensors : nullptr);
+      drawWorld(rig.cam, rig.mode == CamMode::Top, !rig.AtCar(), show.rays ? &sensors : nullptr,
+                rig.mode == CamMode::Hood ? selected : -1);
     };
     const bool reduced = gfx.Scale() < 1;
     if (reduced) {   // draw small, then stretch over the window; the panels stay sharp
@@ -1309,7 +1524,7 @@ int RunGui(const GuiOptions &opt)
     hudCam.zoom = ui;
     BeginMode2D(hudCam);
 
-    nameTags.Draw(shown, names, place, selected, rig.mode == CamMode::Chase ? selected : -1, rig.cam, ui, frame);
+    nameTags.Draw(shown, names, place, selected, rig.AtCar() ? selected : -1, rig.cam, ui, frame);
 
     if (show.hud) {
       if (panels.race) DrawRacePanel(layout.race, world, selected, names[selected], place[selected], minimap, colors);
@@ -1327,25 +1542,36 @@ int RunGui(const GuiOptions &opt)
     }
     menu.Draw(gfx, menuBox);
     if (paused) Ui::DrawT("PAUSED", sw / 2 - 60, 20, 30, RED);
+    if (GetTime() < noticeUntil) {   // in the part of the window without panels
+      const float w = (float)Ui::Measure(notice.c_str(), 20);
+      const float x = layout.free.x + (layout.free.width - w) / 2, y = std::max(layout.free.y + 14, 60.0f);
+      DrawRectangleRounded(Rectangle{x - 14, y - 6, w + 28, 34}, 0.4f, 6, Color{12, 16, 22, 200});
+      Ui::DrawT(notice.c_str(), x, y, 20, Color{255, 210, 60, 255});
+    }
     if (help && !menu.open) {
       const char *lines[] = {
         "DRIVE    arrows (hold Down at a stop to reverse)   Shift fine control   R back on track",
         "         I AI driver (or A in chase view)   T traction control   B ABS   [ ] CG back/fwd   - = CG height",
-        "CAMERA   C god / chase / top   Tab or click: select car   Z follow car   Home whole track",
+        "CAMERA   C chase / hood (when you drive) / top / god   Tab or click: select car   Z follow car   Home whole track",
         "         god/top: wheel zoom, WASD / middle-drag pan   god: right-drag orbit, X all cars",
         "PANELS   0 all   1 race   2 driver   3 tires   4 AI view   5 picture   (1-5 kept per view)",
         "         6 speed trails   7 sensor rays in 3D        P pause   H help",
-        "GRAPHICS G menu: trees, shadows, resolution ... (what costs FPS)",
+        "GRAPHICS G menu: trees, shadows, resolution ... (what costs FPS), gamepad vibration",
         "UI SIZE  Ctrl + =  larger   Ctrl + -  smaller   Ctrl + 0  fit to window",
+        "GAMEPAD  left stick steer   RT throttle   LT brake (hold at a stop to reverse)   right stick camera",
+        "         A AI driver   B back on track   X picture   Y camera view   LB ABS   RB traction control",
+        "         Menu pause   View graphics menu (D-pad to choose, B to close)",
       };
-      int n = 8, bw = 860, bh = 28 * n + 50;
+      int n = (int)(sizeof lines / sizeof *lines), bw = 860, bh = 28 * n + 50;
       Rectangle r{(float)(sw - bw) / 2, (float)(sh - bh) / 2, (float)bw, (float)bh};
       Ui::Box(r, "KEYS");
       for (int k = 0; k < n; k++) Ui::DrawT(lines[k], (int)r.x + 20, (int)r.y + 36 + 28 * k, 18, RAYWHITE);
     }
     else {
       const char *hint = "H: keys   G: graphics";
-      Ui::DrawT(hint, sw / 2 + 40 - Ui::Measure(hint, 16), sh - 22, 16, Color{255, 255, 255, 160});
+      const float x = (float)(sw / 2 + 40 - Ui::Measure(hint, 16));
+      DrawRectangleRounded(Rectangle{x - 10, sh - 25.0f, sw / 2 + 232 - x, 24}, 0.4f, 6, Color{12, 16, 22, 110});   // over a white hood
+      Ui::DrawT(hint, x, sh - 22.0f, 16, Color{255, 255, 255, 180});
     }
     Ui::DrawT(TextFormat("%d FPS   UI %.0f%%", GetFPS(), ui * 100), sw / 2 + 60, sh - 22, 16, Color{120, 220, 120, 200});
     EndMode2D();
@@ -1382,6 +1608,11 @@ int main(int argc, char **argv)
     else if (strcmp(argv[i], "--dagger-steps") == 0 && i + 1 < argc) train.daggerSteps = std::max(100L, atol(argv[++i]));
     else if (strcmp(argv[i], "--bot-skill") == 0 && i + 1 < argc) train.botSkill = atof(argv[++i]);
     else if (strcmp(argv[i], "--teacher") == 0 && i + 1 < argc) train.teacher = argv[++i];
+    else if (strcmp(argv[i], "--corner-teacher") == 0 && i + 1 < argc) train.cornerTeacher = argv[++i];
+    else if (strcmp(argv[i], "--safety") == 0 && i + 1 < argc) train.safety = atof(argv[++i]);
+    else if (strcmp(argv[i], "--safety-noise") == 0 && i + 1 < argc) train.safetyNoise = atof(argv[++i]);
+    else if (strcmp(argv[i], "--safety-lateral") == 0 && i + 1 < argc) train.safetyLateral = atof(argv[++i]);
+    else if (strcmp(argv[i], "--corner-look") == 0 && i + 1 < argc) train.cornerLook = atof(argv[++i]);
     else if ((strcmp(argv[i], "--sensors") == 0 || strcmp(argv[i], "--rate") == 0 || strcmp(argv[i], "--steer") == 0) && i + 1 < argc) {
       const char *key = argv[i] + 2, *value = argv[++i];
       if (!DriverSpec().Set(key, value)) {
@@ -1403,6 +1634,9 @@ int main(int argc, char **argv)
     else if (strcmp(argv[i], "--critic-warmup") == 0 && i + 1 < argc) train.criticWarmup = atol(argv[++i]);
     else if (strcmp(argv[i], "--oval-share") == 0 && i + 1 < argc) train.ovalShare = atof(argv[++i]);
     else if (strcmp(argv[i], "--hard-starts") == 0 && i + 1 < argc) train.hardStarts = atof(argv[++i]);
+    else if (strcmp(argv[i], "--fast-corners") == 0 && i + 1 < argc) train.fastCorners = atof(argv[++i]);
+    else if (strcmp(argv[i], "--track-pool") == 0 && i + 1 < argc) train.trackPool = std::max(1, atoi(argv[++i]));
+    else if (strcmp(argv[i], "--eval-seed") == 0 && i + 1 < argc) train.evalSeed = std::max(1001L, atol(argv[++i]));
     else if (strcmp(argv[i], "--mid-drift-starts") == 0 && i + 1 < argc) train.midDriftStarts = atof(argv[++i]);
     else if (strcmp(argv[i], "--hairpin-share") == 0 && i + 1 < argc) train.hairpinShare = atof(argv[++i]);
     else if (strcmp(argv[i], "--episode-time") == 0 && i + 1 < argc) train.episodeTime = atof(argv[++i]);
