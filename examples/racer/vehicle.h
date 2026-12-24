@@ -322,6 +322,8 @@ namespace Racer
     double Rpm() const { return m_rpm; }
     int Gear() const { return m_gear; }                         // -1 reverse, 1..n
     bool Shifting() const { return m_shiftTimer > 0; }
+    bool ClutchClosed() const { return m_clutchEngaged; }        // false: changing gear or pulling away
+    double TcsCut() const { return tcsAssist ? m_tcsCut : 1; }  // share of the engine torque it lets through
     const Controls &Applied() const { return m_applied; }       // pedals after reverse swap
     const Wheel &GetWheel(int i) const { return m_wheels[i]; }
     double YawInertia() const { return spec.yawInertiaScale * spec.mass * spec.cgToFront * spec.CgToRear(); }

@@ -2,8 +2,8 @@
 #define __RACER_GRAPHICS_H__
 
 // Picture quality settings: the options that cost frame rate, a menu for them (G) and a
-// small text file that remembers them. The gamepad's vibration is set there too; the presets
-// leave it alone.
+// small text file that remembers them. The sound's loudness and the gamepad's vibration are
+// set there too; the presets leave those alone.
 
 #include <raylib.h>
 #include <algorithm>
@@ -23,10 +23,15 @@ namespace Racer
     int scale = 2;        // 3D resolution: 0 = 50 %, 1 = 75 %, 2 = 100 %
     int antialias = 1;    // 4x MSAA; chosen when the window opens, only works at 100 %
     int picture = 1;      // picture-in-picture: 0 every other frame, 1 every frame
+    int sound = 2;        // 0 off, 1 low, 2 medium, 3 high
     int vibration = 2;    // gamepad: 0 off, 1 weak, 2 full
 
     double Vibration() const { return 0.5 * vibration; }
+    float Volume() const { return sound <= 0 ? 0.0f : sound == 1 ? 0.18f : sound == 2 ? 0.42f : 0.9f; }
     float Scale() const { return 0.5f + 0.25f * scale; }
+
+    // What has nothing to do with the picture comes from `o`: a preset must not change it.
+    void KeepOthers(const GraphicsSettings &o) { sound = o.sound; vibration = o.vibration; }
 
     static GraphicsSettings Preset(int level)   // 0 low, 1 medium, 2 high
     {
@@ -39,7 +44,7 @@ namespace Racer
     bool operator==(const GraphicsSettings &o) const
     {
       return trees == o.trees && shadows == o.shadows && trackside == o.trackside && scale == o.scale &&
-             antialias == o.antialias && picture == o.picture && vibration == o.vibration;
+             antialias == o.antialias && picture == o.picture && sound == o.sound && vibration == o.vibration;
     }
   };
 
@@ -59,6 +64,7 @@ namespace Racer
       {"3D resolution", "scale", &GraphicsSettings::scale, {"50 %", "75 %", "100 %"}},
       {"Edge smoothing (next start)", "antialias", &GraphicsSettings::antialias, {"off", "on"}},
       {"Small picture", "picture", &GraphicsSettings::picture, {"half rate", "full rate"}},
+      {"Sound (M: mute)", "sound", &GraphicsSettings::sound, {"off", "low", "medium", "high"}},
       {"Gamepad vibration", "vibration", &GraphicsSettings::vibration, {"off", "weak", "full"}},
     };
     return options;
@@ -118,7 +124,7 @@ namespace Racer
       if (m_row == 0) {
         int level = Level(g);
         g = GraphicsSettings::Preset(level < 0 ? (step > 0 ? 2 : 0) : std::clamp(level + step, 0, 2));
-        g.vibration = before.vibration;
+        g.KeepOthers(before);
       }
       else {
         const GraphicsOption &o = GraphicsOptions()[m_row - 1];
@@ -171,7 +177,7 @@ namespace Racer
     {
       for (int i = 0; i < 3; i++) {
         GraphicsSettings p = GraphicsSettings::Preset(i);
-        p.vibration = g.vibration;
+        p.KeepOthers(g);
         if (g == p) return i;
       }
       return -1;

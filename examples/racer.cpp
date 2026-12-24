@@ -15,6 +15,8 @@
 #include "racer/input.h"
 #include "racer/gamepad.h"
 #include "racer/rumble.h"
+#include "racer/audio.h"
+#include "racer/speaker.h"
 #include "racer/track.h"
 #include "racer/collision.h"
 #include "racer/world.h"
@@ -70,6 +72,7 @@ using namespace Racer;
 //       --rate 20|40            decisions per second
 //       --steer linear|fine     steering scale, fine: more precise around the centre
 //       --train-every N      decisions per network update
+//   run --sound-demo F   write the car's sounds to the WAV file F (engine, gears, tires, hits)
 //   run --eval N         drive the saved model N tracks (standard + held-out), --laps L
 //   run --eval-bot N     the scripted bot through the same environment, for comparison
 // Keys and gamepad buttons are listed on screen (H shows them).
@@ -91,6 +94,97 @@ namespace
 
   double Kmh(double ms) { return ms * 3.6; }
 
+  // The sound of a scripted drive, heard from behind car 0, without a window or a sound device.
+  struct SoundBench
+  {
+    World world;
+    SoundDirector director;
+    Synth synth;
+    SoundFrame frame;
+    std::vector<float> out;   // left, right, ...
+    float volume = 1;
+    bool playing = true;
+    int hits = 0, contacts = 0;   // all / collisions in the last frame
+    double hardest = 0;
+
+    SoundBench(const Track &track, int cars) : world(track)
+    {
+      for (int i = 0; i < cars; i++) world.cars[world.AddCar()].tcsAssist = true;
+    }
+
+    // `drive` sets the controls before every frame of 1/60 s.
+    void Run(double seconds, const std::function<void(World &, std::vector<Controls> &)> &drive)
+    {
+      std::vector<Controls> controls(world.cars.size());
+      for (int k = 0; k < (int)std::lround(seconds * 60); k++) {
+        drive(world, controls);
+        world.events.clear();
+        if (playing) for (int i = 0; i < 4; i++) world.Step(controls);
+        contacts = (int)world.events.size();
+        const Vehicle &car = world.cars[0];
+        const Vec2 ahead = Rotate(Vec2(1, 0), car.Yaw());
+        Listener ear;
+        ear.position = car.Position() - ahead * 6;
+        ear.velocity = car.Velocity();
+        ear.right = Vec2(ahead.y, -ahead.x);
+        ear.level = 0.85;
+        frame = director.Update(world, 0, ear, world.events, playing, 1.0 / 60);
+        for (const HitSound &h : director.hits) { hits++; hardest = std::max(hardest, (double)h.strength); }
+        synth.Send(frame, director.hits, volume);
+        out.resize(out.size() + 2 * (kSampleRate / 60));
+        synth.Render(out.data() + out.size() - 2 * (kSampleRate / 60), kSampleRate / 60);
+      }
+    }
+  };
+}
+
+// --sound-demo: half a minute with everything that makes a noise, to listen to without driving.
+int WriteSoundDemo(const char *path)
+{
+  SoundBench b(Track::Oval(), 2);
+  World &w = b.world;
+  auto put = [&](int car, double s, double lateral, double speed, double degrees) {
+    Vec2 t;
+    const Vec2 p = w.track.PointAt(s, lateral, &t);
+    const double yaw = std::atan2(t.y, t.x) + degrees * kPi / 180;
+    w.Place(car, p, yaw);
+    w.cars[car].SetVelocity(Rotate(Vec2(speed, 0), yaw), 0);
+    w.cars[car].SelectGear();
+  };
+  auto part = [&](const char *what, double seconds, const std::function<void(World &, std::vector<Controls> &)> &drive) {
+    printf("%6.1f s  %s\n", b.out.size() / 2.0 / kSampleRate, what);
+    b.Run(seconds, drive);
+  };
+  using C = std::vector<Controls>;
+  put(1, 1500, 0, 0, 0);   // out of earshot
+  put(0, 60, 0, 0, 0);
+  part("idling", 1.5, [](World &, C &) {});
+  part("full throttle through the gears", 10, [](World &, C &c) { c[0] = Controls{0, 1, 0}; });
+  part("off the throttle", 2, [](World &, C &c) { c[0] = Controls(); });
+  part("hard braking, tires sliding", 2, [](World &, C &c) { c[0] = Controls{0, 0, 1}; });
+  put(0, 300, -4, 12, 0);
+  w.cars[0].tcsAssist = false;
+  part("power slide", 1.6, [](World &, C &c) { c[0] = Controls{0.5, 1, 0}; });
+  w.cars[0].tcsAssist = true;
+  put(0, 300, -9, 25, 0);
+  part("on the grass", 1.5, [](World &w, C &c) { c[0] = Cruise(w.cars[0], 25, 0); });
+  put(0, 300, 9.2, 25, 4);
+  part("along the wall", 2, [](World &w, C &c) { c[0] = Cruise(w.cars[0], 25, 0.25); });
+  put(0, 300, 4, 22, 60);
+  part("hard into the wall", 2, [](World &, C &c) { c[0] = Controls(); });
+  put(0, 300, 0, 5, 0);
+  put(1, 280, 0, 20, 0);
+  part("hit from behind by another car", 2.5, [](World &w, C &c) { c[0] = Cruise(w.cars[0], 5, 0); c[1] = Controls(); });
+  put(0, 400, -4, 0, 0);
+  put(1, 250, 3, 60, 0);
+  part("another car comes past at 216 km/h", 5, [](World &w, C &c) { c[0] = Controls(); c[1] = Cruise(w.cars[1], 60, 0); });
+
+  std::vector<short> pcm(b.out.size());
+  for (size_t i = 0; i < pcm.size(); i++) pcm[i] = (short)std::lround(32767 * b.out[i]);
+  Wave wave{(unsigned)(pcm.size() / 2), (unsigned)kSampleRate, 16, 2, pcm.data()};
+  const bool ok = ExportWave(wave, path);
+  printf("%s %s\n", ok ? "written:" : "could not write", path);
+  return ok ? 0 : 1;
 }
 
 int RunChecks()
@@ -422,6 +516,125 @@ int RunChecks()
     RumbleOutput last;
     for (int i = 0; i < 24; i++) last = r.Update(cruise, st, 0, false, dt);
     check(last.low == 0 && last.high == 0, "a jolt is over 0.4 s later, even when paused", last.low);
+  }
+
+  // 10d. Sound: the note follows the engine, contacts are sorted, nothing clips or clicks.
+  {
+    printf("[sound]\n");
+    auto steady = [](float rpm, float load, double seconds) {   // one engine, both channels mixed
+      Synth synth;
+      SoundFrame f;
+      f.master = 1;
+      f.cars[0].gain = 1;
+      f.cars[0].rpm = rpm;
+      f.cars[0].load = load;
+      synth.Send(f, {}, 1);
+      std::vector<float> out(2 * (size_t)(seconds * kSampleRate)), mono;
+      synth.Render(out.data(), (int)out.size() / 2);
+      for (size_t i = out.size() / 2; i + 1 < out.size(); i += 2) mono.push_back((out[i] + out[i + 1]) / 2);   // settled half
+      return mono;
+    };
+    auto rms = [](const std::vector<float> &x, size_t from = 0) {
+      double sum = 0;
+      for (size_t i = from; i < x.size(); i++) sum += (double)x[i] * x[i];
+      return std::sqrt(sum / std::max<size_t>(1, x.size() - from));
+    };
+    auto strength = [](const std::vector<float> &x, double hz) {   // of the first four harmonics
+      double sum = 0;
+      for (int h = 1; h <= 4; h++) {
+        double re = 0, im = 0, w = 2 * kPi * hz * h / kSampleRate;
+        for (size_t i = 0; i < x.size(); i++) { re += x[i] * std::cos(w * i); im += x[i] * std::sin(w * i); }
+        sum += std::hypot(re, im) / x.size();
+      }
+      return sum;
+    };
+    for (float rpm : {900.0f, 3000.0f, 6500.0f}) {
+      const std::vector<float> x = steady(rpm, 1, 2);
+      double best = 0, at = 0;
+      for (int k = -8; k <= 8; k++) {
+        const double hz = rpm / 20 * (1 + 0.04 * k), s = strength(x, hz);
+        if (s > best) { best = s; at = hz; }
+      }
+      check(std::fabs(at / (rpm / 20) - 1) < 0.01, TextFormat("%.0f rpm sounds at 3 pulses per turn (Hz)", rpm), at);
+    }
+    check(rms(steady(4000, 1, 1)) > 1.4 * rms(steady(4000, 0, 1)), "full throttle is louder than closed", rms(steady(4000, 1, 1)) / rms(steady(4000, 0, 1)));
+
+    // pulling away and through the gears: the note never falls while the car stays in first
+    {
+      SoundBench b(Track::Oval(), 1);
+      double top = 0, worst = 0;
+      bool finite = true;
+      b.Run(9, [&](World &w, std::vector<Controls> &c) {
+        c[0].throttle = 1;
+        if (w.cars[0].Gear() == 1 && !w.cars[0].Shifting()) {
+          top = std::max(top, (double)b.frame.cars[0].rpm);
+          if (w.time > 0.1) worst = std::max(worst, top - b.frame.cars[0].rpm);
+        }
+      });
+      float peak = 0, step = 0;
+      for (size_t i = 0; i < b.out.size(); i++) {
+        finite = finite && std::isfinite(b.out[i]);
+        peak = std::max(peak, std::fabs(b.out[i]));
+        if (i >= 2) step = std::max(step, std::fabs(b.out[i] - b.out[i - 2]));
+      }
+      check(worst < 400, "first gear: the note does not fall back (rpm)", worst);
+      check(finite && peak < 0.9 && peak > 0.1, "0-9 s at full throttle: loudest sample", peak);
+      check(step < 0.25, "no clicks: largest jump between two samples", step);
+      const size_t before = b.out.size();
+      b.playing = false;
+      b.Run(0.6, [](World &, std::vector<Controls> &) {});
+      std::vector<float> tail(b.out.end() - 2 * kSampleRate / 10, b.out.end());
+      check(b.out.size() > before && rms(tail) < 1e-3, "paused: silent after half a second", rms(tail));
+      b.playing = true;
+      b.volume = 0;
+      b.Run(0.3, [](World &, std::vector<Controls> &) {});
+      tail.assign(b.out.end() - 2 * kSampleRate / 10, b.out.end());
+      check(rms(tail) < 1e-6, "volume 0: silent", rms(tail));
+    }
+
+    // along the wall: one blow, then scraping
+    auto intoWall = [&](double speed, double degrees, float &scrape) {
+      SoundBench b(Track::Oval(), 1);
+      Vec2 t;
+      const Vec2 p = b.world.track.PointAt(200, 9.2, &t);
+      const double yaw = std::atan2(t.y, t.x);
+      b.world.Place(0, p, yaw + degrees * kPi / 180);
+      b.world.cars[0].SetVelocity(Rotate(Vec2(speed, 0), yaw + degrees * kPi / 180), 0);
+      b.world.cars[0].SelectGear();
+      int contacts = 0;
+      scrape = 0;
+      b.Run(1.5, [&](World &, std::vector<Controls> &c) {
+        c[0] = Cruise(b.world.cars[0], speed, degrees < 10 ? 0.02 : 0);   // leaning on the wall
+        contacts += b.contacts > 0;
+        scrape = std::max(scrape, b.frame.scrape);
+      });
+      check(b.hits >= 1 && b.hits <= 4, TextFormat("%.0f deg into the wall: hits (%d frames of contact)", degrees, contacts), b.hits);
+      return b.hardest;
+    };
+    float scrape = 0, unused = 0;
+    const double light = intoWall(25, 4, scrape), hard = intoWall(25, 40, unused);
+    check(scrape > 0.2, "rubbing along the wall scrapes", scrape);
+    check(hard > 1.5 * light, "a hard hit is stronger than a light one", hard / std::max(1e-9, light));
+
+    // a car that comes past at 60 m/s: high, then low, and from one side
+    {
+      SoundBench b(Track::Oval(), 2);
+      Vec2 t;
+      b.world.Place(0, b.world.track.PointAt(300, -4, &t), 0);
+      b.world.Place(1, b.world.track.PointAt(200, 3, &t), std::atan2(t.y, t.x));
+      b.world.Place(0, b.world.track.PointAt(300, -4), std::atan2(t.y, t.x));
+      b.world.cars[1].SetVelocity(t * 60, 0);
+      b.world.cars[1].SelectGear();
+      float high = 0, low = 9, side = 0;
+      b.Run(3, [&](World &w, std::vector<Controls> &c) {
+        c[1] = Cruise(w.cars[1], 60, 0);
+        high = std::max(high, b.frame.cars[1].pitch);
+        low = std::min(low, b.frame.cars[1].pitch);
+        if (std::fabs(b.frame.cars[1].pan) > std::fabs(side)) side = b.frame.cars[1].pan;
+      });
+      check(high > 1.15 && low < 0.9, "passing car: pitch before / after", high / low);
+      check(side < -0.2, "passing on the left is heard on the left", side);
+    }
   }
 
   // 11. Tracks: the reference circuit and random ones are valid and reproducible.
@@ -1080,6 +1293,20 @@ namespace
     for (const Vec2 &p : sr.ahead) DrawCube(To3(car.Position() + Rotate(p, car.Yaw()), 0.3), 0.5f, 0.5f, 0.5f, Color{80, 220, 230, 255});
   }
 
+  // Where the sound is heard: at the camera, or in the overviews at the place it looks at.
+  Listener ListenFrom(const CameraRig &rig, const Vehicle &selected)
+  {
+    Listener ear;
+    ear.atCar = rig.AtCar();
+    ear.level = rig.mode == CamMode::Hood ? 1.0 : ear.atCar ? 0.85 : 0.6;
+    const Vector3 at = ear.atCar ? rig.cam.position : rig.cam.target;
+    ear.position = Vec2(at.x, -at.z);
+    ear.velocity = selected.Velocity();
+    const Vector3 r = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(rig.cam.target, rig.cam.position), rig.cam.up));
+    ear.right = Vec2(r.x, -r.z);
+    return ear;
+  }
+
   struct ViewToggles
   {
     bool hud = true, trails = true, rays = false;
@@ -1089,7 +1316,7 @@ namespace
 int RunGui(const GuiOptions &opt)
 {
   GraphicsSettings gfx = opt.graphics < 0 ? LoadGraphics() : GraphicsSettings::Preset(opt.graphics);
-  if (opt.graphics >= 0) gfx.vibration = LoadGraphics().vibration;
+  if (opt.graphics >= 0) gfx.KeepOthers(LoadGraphics());
   SetConfigFlags((gfx.antialias ? FLAG_MSAA_4X_HINT : 0) | FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE);
   InitWindow(1440, 900, "Racer");
   SetTargetFPS(60);
@@ -1239,6 +1466,11 @@ int RunGui(const GuiOptions &opt)
   DeviceSelector device;   // keyboard or gamepad, whichever was used last
   Rumble rumble;
   XInputMotors motors;
+  Speaker speaker;
+  SoundDirector director;
+  bool muted = false;      // key M
+  std::vector<ImpactEvent> impacts;   // of this frame
+  if (opt.shot.empty() && !speaker.Open()) TraceLog(LOG_WARNING, "no sound device: driving without sound");
   std::string notice;      // short message at the top of the window
   double noticeUntil = 0;
   auto say = [&](const std::string &text, double seconds) { notice = text; noticeUntil = GetTime() + seconds; };
@@ -1326,6 +1558,10 @@ int RunGui(const GuiOptions &opt)
         (padMenu && pad.Pressed(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))) menu.open = !menu.open;
     frameCount++;
     if (IsKeyPressed(KEY_H) || IsKeyPressed(KEY_F1)) help = !help;
+    if (IsKeyPressed(KEY_M)) {
+      muted = !muted;
+      say(!speaker.IsOpen() ? "No sound device" : gfx.sound == 0 ? "Sound is off in the G menu" : muted ? "Sound off" : "Sound on", 1.5);
+    }
     bool ctrl = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
     if (ctrl && IsKeyPressed(KEY_EQUAL)) { uiManual = std::min(3.0f, Ui::UiScale() * 1.1f); uiAuto = false; }
     if (ctrl && IsKeyPressed(KEY_MINUS)) { uiManual = std::max(0.5f, Ui::UiScale() / 1.1f); uiAuto = false; }
@@ -1405,6 +1641,7 @@ int RunGui(const GuiOptions &opt)
 
     // ---- simulate ----
     double jolt = 0;   // collisions of the player's car in this frame (N s)
+    impacts.clear();
     if (!paused && !(menu.open && opt.shot.empty())) {   // the arrow keys are the menu's while it is open
       accum += frame;
       while (accum >= kPhysicsDt) {
@@ -1437,6 +1674,7 @@ int RunGui(const GuiOptions &opt)
       }
       for (const ImpactEvent &e : world.events)
         if (player >= 0 && (e.car == player || e.other == player)) jolt += e.impulse;
+      impacts = world.events;
       fx.Update(world, frame);   // clears the events
       trails.Update(world);
       telemetry.Record(world, selected);
@@ -1460,7 +1698,7 @@ int RunGui(const GuiOptions &opt)
     Vector2 mouse = GetMousePosition();
     const int padX = pad.Pressed(GAMEPAD_BUTTON_LEFT_FACE_RIGHT) - pad.Pressed(GAMEPAD_BUTTON_LEFT_FACE_LEFT);
     const int padY = pad.Pressed(GAMEPAD_BUTTON_LEFT_FACE_DOWN) - pad.Pressed(GAMEPAD_BUTTON_LEFT_FACE_UP);
-    const int vibrationBefore = gfx.vibration;
+    const int vibrationBefore = gfx.vibration, soundBefore = gfx.sound;
     if (menu.Update(gfx, menuBox, Vector2{mouse.x / ui, mouse.y / ui}, padX, padY) && !SaveGraphics(gfx))
       TraceLog(LOG_WARNING, "could not save %s", GraphicsFile());
     if (gfx.vibration != vibrationBefore) rumble.Hit(0.8);   // feel the new setting
@@ -1470,6 +1708,15 @@ int RunGui(const GuiOptions &opt)
       out.low *= gfx.Vibration();
       out.high *= gfx.Vibration();
       motors.Set(pad.Connected() ? out : RumbleOutput(), GetTime());
+    }
+    if (speaker.IsOpen()) {
+      const bool playing = !paused && !menu.open && IsWindowFocused();
+      const SoundFrame sound = director.Update(world, selected, ListenFrom(rig, world.cars[selected]), impacts, playing, frame);
+      if (gfx.sound != soundBefore) {   // the race is silent behind the menu: let the new loudness be heard
+        muted = false;
+        director.hits.push_back(HitSound{0.5f, false, 1, 0});
+      }
+      speaker.synth.Send(sound, director.hits, muted ? 0 : gfx.Volume());
     }
     int pipW = (int)std::lround(400 * ui), pipH = (int)std::lround(225 * ui);
     bool drawPip = gfx.picture == 1 || frameCount % 2 == 0;
@@ -1556,7 +1803,7 @@ int RunGui(const GuiOptions &opt)
         "         god/top: wheel zoom, WASD / middle-drag pan   god: right-drag orbit, X all cars",
         "PANELS   0 all   1 race   2 driver   3 tires   4 AI view   5 picture   (1-5 kept per view)",
         "         6 speed trails   7 sensor rays in 3D        P pause   H help",
-        "GRAPHICS G menu: trees, shadows, resolution ... (what costs FPS), gamepad vibration",
+        "GRAPHICS G menu: trees, shadows, resolution ... (what costs FPS), sound, vibration   M mute",
         "UI SIZE  Ctrl + =  larger   Ctrl + -  smaller   Ctrl + 0  fit to window",
         "GAMEPAD  left stick steer   RT throttle   LT brake (hold at a stop to reverse)   right stick camera",
         "         A AI driver   B back on track   X picture   Y camera view   LB ABS   RB traction control",
@@ -1568,7 +1815,7 @@ int RunGui(const GuiOptions &opt)
       for (int k = 0; k < n; k++) Ui::DrawT(lines[k], (int)r.x + 20, (int)r.y + 36 + 28 * k, 18, RAYWHITE);
     }
     else {
-      const char *hint = "H: keys   G: graphics";
+      const char *hint = "H: keys   G: graphics, sound";
       const float x = (float)(sw / 2 + 40 - Ui::Measure(hint, 16));
       DrawRectangleRounded(Rectangle{x - 10, sh - 25.0f, sw / 2 + 232 - x, 24}, 0.4f, 6, Color{12, 16, 22, 110});   // over a white hood
       Ui::DrawT(hint, x, sh - 22.0f, 16, Color{255, 255, 255, 180});
@@ -1582,6 +1829,7 @@ int RunGui(const GuiOptions &opt)
     }
   }
 
+  speaker.Close();
   Ui::UnloadUiFonts();
   if (pipTex.id) UnloadRenderTexture(pipTex);
   if (sceneTex.id) UnloadRenderTexture(sceneTex);
@@ -1675,6 +1923,7 @@ int main(int argc, char **argv)
       opt.graphics = level == "low" ? 0 : (level == "medium" ? 1 : 2);
     }
     else if (strcmp(argv[i], "--shot") == 0 && i + 1 < argc) opt.shot = argv[++i];
+    else if (strcmp(argv[i], "--sound-demo") == 0 && i + 1 < argc) return WriteSoundDemo(argv[++i]);
     else if (strcmp(argv[i], "--cam") == 0 && i + 1 < argc) opt.shotCam = atoi(argv[++i]);
     else if (strcmp(argv[i], "--shot-time") == 0 && i + 1 < argc) opt.shotTime = atof(argv[++i]);
   }
